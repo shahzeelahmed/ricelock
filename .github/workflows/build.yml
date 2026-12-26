@@ -15,7 +15,7 @@ jobs:
           mkdir -p app
           cat > app/AndroidManifest.xml <<'END_OF_FILE'
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ricelock" android:versionCode="4" android:versionName="2.0">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ricelock" android:versionCode="5" android:versionName="2.1">
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -193,6 +193,7 @@ jobs:
           import android.graphics.Typeface;
           import java.time.LocalDate;
           import java.time.LocalDateTime;
+          import java.time.ZoneId;
           import java.time.format.DateTimeFormatter;
           import java.time.temporal.IsoFields;
           import java.util.Locale;
@@ -201,8 +202,8 @@ jobs:
           /** Draws every clock style. All measures are in units of 1/720 of the width. */
           class Face {
             /** Add new ones at the end: the picker saves the place in this list. The numbers are places in Palette.ALL. */
-            static final String[] STYLES = {"fetch", "tty", "tiling", "matrix", "btop", "binary", "words", "neovim", "rings", "powerline", "pipes"};
-            static final int[] COLORS = {0, 1, 4, 10, 2, 5, 7, 3, 6, 8, 9};
+            static final String[] STYLES = {"fetch", "tty", "tiling", "matrix", "btop", "binary", "words", "neovim", "rings", "powerline", "pipes", "console", "globe", "shell", "keyboard"};
+            static final int[] COLORS = {0, 1, 4, 10, 2, 5, 7, 3, 6, 8, 9, 13, 16, 14, 19};
 
             /** The person's choice; palette -1 is the style's own. */
             static int style = 0, palette = -1;
@@ -297,6 +298,10 @@ jobs:
                 case 8: rings(); break;
                 case 9: powerline(); break;
                 case 10: pipes(); break;
+                case 11: console(); break;
+                case 12: globe(); break;
+                case 13: shell(); break;
+                case 14: keyboard(); break;
                 default: fetch();
               }
               if (style == 3 || style == 10) box(218, H - 116, 284, 48, 8, k.bg);
@@ -639,6 +644,274 @@ jobs:
               centered(day + " " + date, 360, y + 560, 36, k.ink, true);
               centered("batt " + battery(), 360, y + 612, 28, k.soft, false);
             }
+
+            // ---- The next four take after eDEX-UI, a science fiction terminal (github.com/gitsquared/edex-ui).
+            String caps(String pattern) { return say(pattern).toUpperCase(); }
+            void specks() {
+              for (float y = 30; y < H; y += 60) for (float x = 30; x < 720; x += 60) box(x, y, 3, 3, 0, fade(k.track, 0.7f));
+            }
+            /** A ruled line with ticks at its ends, a name at the left and a note at the right. */
+            void rule(float y, String name, String note) {
+              line(36, y, 684, y, 2, k.track);
+              line(36, y - 6, 36, y + 6, 2, k.soft);
+              line(684, y - 6, 684, y + 6, 2, k.soft);
+              text(name, 40, y + 36, 25, k.ink, true);
+              right(note, 680, y + 36, 23, k.soft, false);
+            }
+            void facts4(float y) {
+              String[] names = {"" + today.getYear(), "WEEK", "DAY", "POWER"}, values = {caps("MMM d"), "" + week, day.toUpperCase(), battery()};
+              float[] xs = {40, 250, 400, 560};
+              for (int i = 0; i < 4; i++) {
+                text(names[i], xs[i], y, 25, k.soft, false);
+                text(values[i], xs[i], y + 36, 30, k.ink, true);
+              }
+            }
+            /** Two close waves that run as far as the share. */
+            void trace(String name, float share, float y, int seed) {
+              text(name, 40, y - 4, 25, k.ink, true);
+              text(pc(share), 40, y + 28, 24, k.soft, false);
+              line(150, y - 40, 684, y - 40, 1, k.track);
+              line(150, y + 40, 684, y + 40, 1, k.track);
+              for (int w = 0; w < 2; w++) {
+                float px = 0, py = 0;
+                for (int i = 0; i <= 88; i++) {
+                  double t = i * 0.13 + seed;
+                  float x = 150 + i * 534 / 88f, v = y - (float) ((Math.sin(t * 2.1) * 9 + Math.sin(t * 4.7 + seed) * 7 + Math.max(0, Math.sin(t * 1.3 + seed)) * 14) * (w == 0 ? 1 : 0.6));
+                  if (i > 0) line(px, py, x, v, w == 0 ? 3 : 2, i / 88f <= share ? (w == 0 ? k.a[3] : k.a[4]) : fade(k.track, 0.8f));
+                  px = x; py = v;
+                }
+              }
+            }
+
+            // ---- 11: the system panel: traces for the hour and the day, a dot for each day of the year
+            void console() {
+              specks();
+              float y = top - 60, end = H - 140;
+              text("PANEL", 40, y, 20, k.ink, true);
+              right("SYSTEM", 680, y, 20, k.ink, true);
+              line(36, y + 12, 684, y + 12, 2, k.track);
+              centered(hh + ":" + mm, 360, y + 182, 196, k.ink, false);
+              y += 222;
+              line(36, y, 684, y, 2, k.track);
+              facts4(y + 38);
+              y += 94;
+              rule(y, "TIME USED", say("EEEE").toUpperCase());
+              trace("HOUR", minute / 60f, y + 96, 3);
+              trace("DAY", dayShare, y + 186, 8);
+              y += 242;
+              int days = today.lengthOfYear(), at = today.getDayOfYear();
+              rule(y, "YEAR", at + " OUT OF " + days + " DAYS");
+              for (int i = 0; i < days; i++) {
+                boolean on = i + 1 == at;
+                float x = 42 + i / 10 * 17.4f, cy = y + 58 + i % 10 * 17.4f, size = on ? 13 : 8;
+                box(x - size / 2 + 4, cy - size / 2 + 4, size, size, 1, on ? k.a[1] : i + 1 < at ? k.a[3] : k.track);
+              }
+              y += 252;
+              text("BATT", 40, y + 9, 25, k.ink, true);
+              box(130, y - 4, 460, 8, 0, k.track);
+              box(130, y - 4, 460 * battShare(), 8, 0, k.a[3]);
+              right(battery(), 680, y + 9, 25, k.ink, false);
+              y += 40;
+              int rows = (int) ((end - y - 54) / 40);
+              if (rows < 1) return;
+              rule(y, "NEXT DAYS", "DATE | DAY | WEEK");
+              for (int i = 1; i <= Math.min(9, rows); i++) {
+                LocalDate d = today.plusDays(i);
+                float base = y + 42 + i * 40;
+                text(d.format(DateTimeFormatter.ofPattern("d MMM")).toLowerCase(), 40, base, 28, k.soft, false);
+                text(d.format(DateTimeFormatter.ofPattern("EEEE")).toLowerCase(), 220, base, 28, k.ink, false);
+                right("" + d.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR), 680, base, 28, k.soft, false);
+              }
+            }
+
+            // ---- 12: the globe over your time zone, with the real day and night
+            void globe() {
+              specks();
+              float y = top - 60;
+              text("WORLD VIEW", 40, y, 20, k.ink, true);
+              right("DAY AND NIGHT", 680, y, 20, k.ink, true);
+              line(36, y + 12, 684, y + 12, 2, k.track);
+              centered(hh + ":" + mm, 360, y + 182, 196, k.ink, false);
+              y += 222;
+              line(36, y, 684, y, 2, k.track);
+              facts4(y + 38);
+              y += 92;
+              line(36, y, 684, y, 2, k.track);
+              float room = H - 260 - y, r = Math.min(306, room / 2 - 14), cy = y + room / 2;
+              double offset = ZoneId.systemDefault().getRules().getOffset(now).getTotalSeconds() / 3600.0;
+              double utc = hour + minute / 60.0 - offset, lon0 = offset * 15, lat0 = Math.toRadians(16);
+              double sunLat = Math.toRadians(-23.44 * Math.cos(2 * Math.PI / 365 * (today.getDayOfYear() + 10))), sunLon = (12 - utc) * 15;
+              box(360 - r, cy - r, r * 2, r * 2, r, fade(k.panel, 0.55f));
+              frame(360 - r, cy - r, r * 2, r * 2, r, 2, k.track);
+              for (double lat = -87; lat <= 87; lat += 3) {
+                double a = Math.toRadians(lat);
+                int n = (int) Math.max(4, Math.round(120 * Math.cos(a)));
+                for (int i = 0; i < n; i++) {
+                  double lon = -180 + 360.0 * i / n, b = Math.toRadians(lon - lon0);
+                  double depth = Math.sin(lat0) * Math.sin(a) + Math.cos(lat0) * Math.cos(a) * Math.cos(b);
+                  if (depth < 0.05 || !Land.at(lat, lon)) continue;
+                  double sx = Math.cos(a) * Math.sin(b), sy = Math.cos(lat0) * Math.sin(a) - Math.sin(lat0) * Math.cos(a) * Math.cos(b);
+                  double sun = Math.sin(a) * Math.sin(sunLat) + Math.cos(a) * Math.cos(sunLat) * Math.cos(Math.toRadians(lon - sunLon));
+                  float size = (float) (4 + 6 * depth);
+                  box(360 + (float) sx * r - size / 2, cy - (float) sy * r - size / 2, size, size, size / 2, sun > 0.05 ? k.a[2] : sun > -0.1 ? k.a[1] : fade(k.a[4], 0.42f));
+                }
+              }
+              for (int i = 0; i < 4; i++) {   // brackets round the view
+                float sx = i % 2 == 0 ? 1 : -1, sy = i < 2 ? 1 : -1, x = 360 - sx * 316, v = cy - sy * (r + 6);
+                line(x, v, x + sx * 36, v, 3, k.soft);
+                line(x, v, x, v + sy * 36, 3, k.soft);
+              }
+              float base = H - 206;
+              line(36, base - 40, 684, base - 40, 2, k.track);
+              double over = ((sunLon + 540) % 360 + 360) % 360 - 180;
+              text("SUN OVER", 40, base, 25, k.soft, false);
+              text(String.format(Locale.US, "%.0f%s %.0f%s", Math.abs(Math.toDegrees(sunLat)), sunLat < 0 ? "S" : "N", Math.abs(over), over < 0 ? "W" : "E"), 40, base + 36, 30, k.ink, true);
+              right("UTC", 680, base, 25, k.soft, false);
+              int m = (int) Math.round(((utc % 24 + 24) % 24) * 60) % 1440;
+              right(String.format(Locale.US, "%02d:%02d", m / 60, m % 60), 680, base + 36, 30, k.ink, true);
+            }
+
+            // ---- 13: a shell with a tab for each day, the time set in dollar signs
+            void shape(int color, float line, float... xy) {
+              if (line > 0) { p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(line * u); } else p.setStyle(Paint.Style.FILL);
+              p.setColor(color);
+              Path s = new Path();
+              s.moveTo(xy[0] * u, xy[1] * u);
+              for (int i = 2; i < xy.length; i += 2) s.lineTo(xy[i] * u, xy[i + 1] * u);
+              s.close();
+              c.drawPath(s, p);
+            }
+            void shell() {
+              specks();
+              float y = top - 60, end = H - 150;
+              text("TERMINAL", 32, y, 20, k.ink, true);
+              right("MAIN SHELL", 688, y, 20, k.ink, true);
+              y += 22;
+              shape(k.a[3], 3, 28, y, 672, y, 692, y + 20, 692, end, 60, end, 28, end - 32);
+              float x = 28;
+              for (int i = 1; i <= 7; i++) {
+                boolean on = i == dow;
+                float w = on ? 214 : 75;
+                if (on && i == 7) shape(k.a[3], 0, x, y, 672, y, 692, y + 20, 692, y + 48, x, y + 48);
+                else if (on) shape(k.a[3], 0, x, y, x + w, y, x + w + 24, y + 48, x, y + 48);
+                else if (i < 7) line(x + w, y, x + w + 24, y + 48, 2, k.track);
+                centered(on ? say("EEEE").toUpperCase() : "mtwtfss".substring(i - 1, i).toUpperCase(), x + w / 2 + 10, y + 34, on ? 27 : 24, on ? k.bg : k.soft, on);
+                x += w;
+              }
+              line(28, y + 48, 692, y + 48, 2, k.a[3]);
+              y += 100;
+              run(56, y, 28, "~/clock ", k.a[2], "$ ", k.soft, "date", k.ink);
+              y += 34;
+              float cell = Math.min(35.2f, (end - y - 480) / 5);
+              String time = hh + mm;
+              float[] at = {0, 4, 10, 14};
+              for (int n = 0; n < 4; n++) for (int i = 0; i < 15; i++)
+                if (DIGITS[time.charAt(n) - '0'].charAt(i) == '1') for (int j = 0; j < 2; j++)
+                  text("$$", 56 + (at[n] + i % 3) * 35.2f, y + (i / 3 + j * 0.5f) * cell * 1.32f + 22, 29.3f, n < 2 ? k.a[1] : k.a[3], true);
+              for (int i = 1; i <= 3; i += 2) for (int j = 0; j < 2; j++) text("$$", 56 + 8 * 35.2f, y + (i + j * 0.5f) * cell * 1.32f + 22, 29.3f, k.soft, true);
+              y += cell * 6.6f + 56;
+              run(56, y, 28, "~/clock ", k.a[2], "$ ", k.soft, "neofetch", k.ink);
+              int left = today.lengthOfYear() - today.getDayOfYear();
+              String[] names = {"Date", "Week", "Month", "Year", "Left", "Battery"};
+              String[] values = {say("d MMMM yyyy"), "" + week, pc(monthShare) + " gone", pc(yearShare) + " gone", left + (left == 1 ? " day" : " days"), battery()};
+              float step = Math.min(46, (end - y - 130) / 6.4f);
+              for (int i = 0; i < 6; i++) run(56, y + 8 + step * (i + 1), 28, names[i], k.a[1], ": ", k.soft, values[i], k.ink);
+              y += 8 + step * 6 + 26;
+              int[] shades = {k.track, k.soft, k.a[4], k.a[3], k.a[6], k.a[2], k.a[1], k.ink};
+              for (int i = 0; i < 8; i++) box(56 + i * 38, y, 38, 26, 0, shades[i]);
+              float row = 42, need = 90 + (monthRows() + 1) * row;
+              if (y + 76 + need < end) {
+                run(56, y + 76, 28, "~/clock ", k.a[2], "$ ", k.soft, "cal", k.ink);
+                month(48, y + 128, 624, row, 27, k.a[3]);
+                y += need;
+              }
+              if (y + 76 < end - 14) {
+                run(56, y + 76, 28, "~/clock ", k.a[2], "$ ", k.soft);
+                box(56 + 10 * 16.8f, y + 52, 16, 32, 0, k.ink);
+              }
+            }
+
+            // ---- 14: a keyboard that lights the time and the day, over a folder for each month
+            void keyboard() {
+              specks();
+              float y = top - 60;
+              centered(hh + ":" + mm, 360, y + 150, 196, k.ink, false);
+              y += 196;
+              line(36, y, 684, y, 2, k.track);
+              facts4(y + 38);
+              y += 94;
+              float keys = Math.min(104, (H - 150 - y - 330) / 5), start = H - 140 - keys * 5, room = start - y - 30;
+              rule(y, "FILESYSTEM", "/" + today.getYear());
+              float step = Math.min(200, (room - 100) / 2);
+              for (int i = 0; i < 12; i++) {
+                int month = today.getMonthValue() - 1;
+                float x = 48 + i % 6 * 108, fy = y + 60 + i / 6 * step, fh = Math.min(72, step - 40);
+                int color = i == month ? k.a[1] : i < month ? k.a[3] : k.track;
+                box(x, fy, 34, 14, 4, color);
+                box(x, fy + 8, 82, fh - 8, 5, color);
+                centered(today.withDayOfMonth(1).withMonth(i + 1).format(DateTimeFormatter.ofPattern("MMM")).toLowerCase(), x + 41, fy + fh + 26, 23, i == month ? k.ink : k.soft, i == month);
+              }
+              float by = Math.min(start - 40, y + 60 + step * 2 + 30);
+              text("used " + pc(yearShare), 40, by + 8, 23, k.soft, false);
+              box(210, by - 4, 474, 8, 0, k.track);
+              box(210, by - 4, 474 * yearShare, 8, 0, k.a[3]);
+
+              String lit = hh + mm + today.getDayOfWeek().name();
+              String[] rows = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+              float w = 65.6f;
+              for (int i = 0; i < 4; i++) {
+                float x = 360 - rows[i].length() * w / 2, ky = start + i * keys;
+                for (int j = 0; j < rows[i].length(); j++, x += w) {
+                  String key = rows[i].substring(j, j + 1);
+                  boolean on = lit.contains(key);
+                  if (on) box(x + 4, ky + 4, w - 8, keys - 8, 7, i == 0 ? k.a[1] : k.a[3]);
+                  else frame(x + 4, ky + 4, w - 8, keys - 8, 7, 2, k.track);
+                  centered(key, x + w / 2, ky + keys / 2 + 11, 32, on ? k.bg : k.soft, on);
+                }
+              }
+              float ky = start + 4 * keys;
+              frame(40, ky + 4, 120, keys - 8, 7, 2, k.track);
+              centered("CTRL", 100, ky + keys / 2 + 9, 25, k.soft, false);
+              frame(168, ky + 4, 384, keys - 8, 7, 2, k.soft);
+              centered(date, 360, ky + keys / 2 + 10, 28, k.ink, false);
+              frame(560, ky + 4, 120, keys - 8, 7, 2, k.track);
+              centered("ENTER", 620, ky + keys / 2 + 9, 25, k.soft, false);
+            }
+          }
+          END_OF_FILE
+          mkdir -p app/src/ricelock
+          cat > app/src/ricelock/Land.java <<'END_OF_FILE'
+          package ricelock;
+
+          /** Land and sea in steps of 3 degrees, from the north pole down, each row from 180 west.
+           *  Worked out from the map of the ENCOM Globe by Rob Scanlon (github.com/arscan/encom-globe). */
+          class Land {
+            static final String[] ROWS = {
+              "000000000000000000000000000000", "000000000000000000000000000000", "0000000f1fffffe000000000000000",
+              "000003ffffffff00f801e07c000000", "00001efffffffe000001e03f000000", "00007fffc0fffc00000773ffee7800",
+              "87f8f7fff8fff8007f87fffffffff1", "c7fffffffe3ff2007fffffffffffff", "efffffffff3f1f01efffffffffffff",
+              "1ffffff9381e0007dffffffffffffe", "03c3fffc7b000067dffffffffffe60", "0201ffff7f8000739fffffffffe0c0",
+              "0001ffffffc000fffffffffffff8c0", "00007fffffc0001ffffffffffff000", "00003ffffe80001ffffffffffff000",
+              "00001ffffd0000fffcf7ffffffd800", "00003ffff8000078ffffffffff2000", "00001fffe0000078dffbfffffb7000",
+              "00001fffe000003f03fffffff3e000", "000007ffc00000fffffffffff90000", "000007fe800002fffff7fffff80000",
+              "000003f0a00001fffffbfffff80000", "000003f2c00003ffff7f3fffe80000", "008000f2380003ffffff1f9fc00000",
+              "0000003e000003ffffbc0f1f080000", "00000007800003fffff806078c0000", "00000001bf0001fffff8060f140000",
+              "000000003f8001fffff802050e0000", "000000003fe00073fff0000e300000", "000000007ff00001fff0000e780000",
+              "00000000fff80001ffc0000f6fc000", "00000000ffff0000ffc0000329f800", "000000007fff0000ffc00001cd3cc0",
+              "000000003fff0000ff800000141440", "200000003fff0000ffc8000003d000", "000000003ffe0000ffb8000007d801",
+              "000000000ffe0000ff3800000ff800", "000000000ffe0000ff3000003ffc10", "000000000ff000007e1000007fff00",
+              "000000000ff000007e0000003ffe00", "000000000fe000003e0000003fff00", "000000000fe000003c000000387e00",
+              "000000001f80000000000000001c03", "000000001f00000000000000000807", "000000001e0000000000000000080c",
+              "000000001c00000000000000000018", "000000003c00000000000000000000", "000000003880000000000000000000",
+              "000000000e00000000000000000000", "000000000000000000000000000000", "000000000000000000000000000000",
+              "0000000007c0000000000000000000", "0000000006000000003fe3fffff800", "000000001e00001bfffffffffffff0",
+              "00001dffff8001fffffffffffffffc", "00fffffffc00ffffffffffffffffe0", "0fffffffff9ffffffffffffffffff0",
+              "1ffffffffffffffffffffffffffff8", "ffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffff"};
+
+            static boolean at(double lat, double lon) {
+              int row = Math.max(0, Math.min(59, (int) ((90 - lat) / 3))), col = (int) Math.floor((lon + 540) % 360 / 3) % 120;
+              return (Character.digit(ROWS[row].charAt(col / 4), 16) >> (3 - col % 4) & 1) == 1;
+            }
           }
           END_OF_FILE
           mkdir -p app/src/ricelock
@@ -684,8 +957,6 @@ jobs:
                 getWindow().setAttributes(p);
               }
               clock = new ClockView(this, new Runnable() { @Override public void run() { unlock(); } });
-              clock.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                  | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
               setContentView(clock);
               IntentFilter f = new IntentFilter(Intent.ACTION_USER_PRESENT);
               f.addAction(Intent.ACTION_SCREEN_ON);
@@ -703,6 +974,9 @@ jobs:
               super.onResume();
               overridePendingTransition(0, 0);
               showing = true;
+              clock.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                  | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                  | (Face.current().light() ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : 0));
               int bg = Face.current().bg;   // the picker may have changed it
               getWindow().setNavigationBarColor(bg);
               getWindow().getDecorView().setBackgroundColor(bg);
@@ -941,7 +1215,17 @@ jobs:
               new Palette("Phosphor", 0x040A06, 0x0C1C10, 0xD2FFDA, 0x4FA864, 0x15401F, 0x7DFFA0, 0x5CF58A, 0xA8FFB8, 0x39E667, 0x2FCF5C, 0x4FDC80, 0x8AFFB0),
               new Palette("Amber", 0x120B02, 0x241604, 0xFFE3B0, 0xB07A2C, 0x4A2F0A, 0xFF8A1F, 0xFFB000, 0xFFD060, 0xFFC030, 0xE89A10, 0xFFA83A, 0xFFBE5C),
               new Palette("Mono", 0x000000, 0x161616, 0xF2F2F2, 0x8A8A8A, 0x333333, 0xFFFFFF, 0xE0E0E0, 0xC8C8C8, 0xF2F2F2, 0xB4B4B4, 0xD4D4D4, 0xFFFFFF),
+              new Palette("Tron", 0x05080D, 0x141A1F, 0xD4E7E8, 0x6B8387, 0x2D383C, 0xD0E5E6, 0xD9E9EA, 0xBFDBDC, 0xAACFD1, 0x8CABAE, 0xA2C5C7, 0xB7D6D8),
+              new Palette("Blade", 0x090B0A, 0x1C130F, 0xECB49F, 0x8A452B, 0x3B2117, 0xEAAC95, 0xEEBBA9, 0xE28E6F, 0xD9683F, 0xB45735, 0xCF633C, 0xDF7F5C),
+              new Palette("Apollo", 0x0E0E0E, 0x222222, 0xF5F5F5, 0x979797, 0x434343, 0xF4F4F4, 0xF6F6F6, 0xF0F0F0, 0xEBEBEB, 0xC3C3C3, 0xE0E0E0, 0xEEEEEE),
+              new Palette("Cyborg", 0x011F1F, 0x093030, 0xAFEBEB, 0x3B9191, 0x184B4B, 0xE0607F, 0xB7EDED, 0xC5D63C, 0x5FD7D7, 0x4EB6B6, 0x5ACECE, 0x77DDDD),
+              new Palette("Red Alert", 0x0A0607, 0x1F0A0D, 0xF898A6, 0x992032, 0x411018, 0xF78D9D, 0xF8A2AE, 0xF46479, 0xF0304C, 0xC72840, 0xE42E49, 0xF24F67),
+              new Palette("Navy", 0x12151F, 0x172131, 0xA4CDF4, 0x35689C, 0x1F354F, 0xFF5C57, 0xAED2F5, 0xF3F99D, 0x4A9BE8, 0x4083C4, 0x4794DE, 0x65AAEB),
+              new Palette("Horizon", 0x1C1E26, 0x2D2E35, 0xECE9E8, 0x918E8F, 0x49494F, 0xE95678, 0xF09483, 0xFAB795, 0x29D398, 0x59E1E3, 0x26BBD9, 0xEE64AE),
+              new Palette("Interstellar", 0xF0F0F0, 0xDEDEDE, 0x1D2B33, 0x5B6B74, 0xC4CBCF, 0xD0342C, 0x0277BD, 0x8A6100, 0x0288D1, 0x00838F, 0x0277BD, 0x5E35B1),
             };
+
+            boolean light() { return (bg >> 8 & 255) > 128; }
           }
           END_OF_FILE
           mkdir -p app/src/ricelock
