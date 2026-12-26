@@ -15,13 +15,17 @@ jobs:
           mkdir -p app
           cat > app/AndroidManifest.xml <<'END_OF_FILE'
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ricelock" android:versionCode="2" android:versionName="1.1">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ricelock" android:versionCode="3" android:versionName="1.2">
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
             <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
             <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
             <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+            <queries>
+              <package android:name="com.miui.securitycenter"/>
+            </queries>
             <application android:label="Rice Lock" android:icon="@drawable/icon" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name="ricelock.MainActivity" android:exported="true">
                 <intent-filter>
@@ -427,6 +431,7 @@ jobs:
           import android.app.Activity;
           import android.content.ComponentName;
           import android.content.Intent;
+          import android.content.pm.PackageManager;
           import android.graphics.Typeface;
           import android.net.Uri;
           import android.os.Build;
@@ -455,9 +460,25 @@ jobs:
               setContentView(scroll);
 
               say("~ $ ricelock", 26, Face.MAUVE);
-              say("Do steps 1 to 4 once, then turn it on.", 15, Face.INK);
+              boolean xiaomi = has("com.miui.securitycenter");
+              say("Do each step once, then turn it on.", 15, Face.INK);
               add("1. Display over other apps", new Runnable() { @Override public void run() {
                 open(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, app())); } });
+              if (xiaomi) xiaomiSteps(); else otherSteps();
+              add("Preview", new Runnable() { @Override public void run() {
+                startActivity(new Intent(MainActivity.this, LockActivity.class).putExtra("preview", true)); } });
+              power = add("", new Runnable() { @Override public void run() { toggle(); } });
+              say("Your PIN, fingerprint or face unlock stays on underneath. Swipe up to reach it.", 13, Face.SOFT);
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+
+            boolean has(String app) {
+              try { getPackageManager().getPackageInfo(app, 0); return true; }
+              catch (PackageManager.NameNotFoundException e) { return false; }
+            }
+
+            /** Poco, Redmi and Xiaomi keep these switches on pages of their own. */
+            void xiaomiSteps() {
               add("2. Other permissions", new Runnable() { @Override public void run() {
                 open(new Intent("miui.intent.action.APP_PERM_EDITOR").putExtra("extra_pkgname", getPackageName())
                     .setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")); } });
@@ -465,11 +486,14 @@ jobs:
               add("3. Autostart", new Runnable() { @Override public void run() {
                 open(new Intent().setComponent(new ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"))); } });
               add("4. Battery saver: No restrictions", new Runnable() { @Override public void run() { open(details()); } });
-              add("Preview", new Runnable() { @Override public void run() {
-                startActivity(new Intent(MainActivity.this, LockActivity.class).putExtra("preview", true)); } });
-              power = add("", new Runnable() { @Override public void run() { toggle(); } });
-              say("Your PIN, fingerprint or face unlock stays on underneath. Swipe up to reach it.", 13, Face.SOFT);
-              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+
+            /** Any other phone: its switches, where it has them, are on the App info page. */
+            void otherSteps() {
+              add("2. Battery: don't optimize", new Runnable() { @Override public void run() {
+                open(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, app())); } });
+              add("3. App info", new Runnable() { @Override public void run() { open(details()); } });
+              say("In Battery usage, allow auto launch and background activity. In Permissions, allow lock screen or pop-up windows. Skip what this phone does not list.", 13, Face.SOFT);
             }
 
             @Override protected void onResume() {
