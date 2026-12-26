@@ -15,7 +15,7 @@ jobs:
           mkdir -p app
           cat > app/AndroidManifest.xml <<'END_OF_FILE'
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ricelock" android:versionCode="3" android:versionName="1.2">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ricelock" android:versionCode="4" android:versionName="2.0">
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -33,6 +33,7 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
+              <activity android:name="ricelock.PickerActivity" android:exported="false" android:screenOrientation="portrait"/>
               <activity android:name="ricelock.LockActivity" android:theme="@style/Lock" android:exported="false" android:showWhenLocked="true" android:launchMode="singleInstance"
                 android:taskAffinity="" android:excludeFromRecents="true" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|keyboardHidden|uiMode"/>
               <service android:name="ricelock.LockService" android:exported="false" android:foregroundServiceType="specialUse">
@@ -98,6 +99,7 @@ jobs:
           import android.content.Context;
           import android.content.Intent;
           import android.content.IntentFilter;
+          import android.content.SharedPreferences;
           import android.graphics.Canvas;
           import android.graphics.Typeface;
           import android.os.BatteryManager;
@@ -109,15 +111,12 @@ jobs:
           class ClockView extends View {
             final Face face;
             final Runnable onSwipe;
-            int battery = -1;
+            static int battery = -1;
             float downY;
 
             final BroadcastReceiver ticks = new BroadcastReceiver() {
               @Override public void onReceive(Context context, Intent i) {
-                if (Intent.ACTION_BATTERY_CHANGED.equals(i.getAction())) {
-                  int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
-                  battery = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / Math.max(1, scale);
-                }
+                if (Intent.ACTION_BATTERY_CHANGED.equals(i.getAction())) level(i);
                 invalidate();
               }
             };
@@ -131,9 +130,16 @@ jobs:
 
             static Typeface bold, regular;
 
+            static void level(Intent i) {
+              if (i != null) battery = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / Math.max(1, i.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
+            }
+
             /** Reads the fonts once, ahead of the first lock. */
             static void warm(Context context) {
               if (bold != null) return;
+              SharedPreferences saved = context.getSharedPreferences("app", Context.MODE_PRIVATE);
+              Face.style = Math.min(saved.getInt("style", 0), Face.STYLES.length - 1);
+              Face.palette = saved.getInt("palette", -1);
               bold = font(context, "bold.ttf", Typeface.BOLD);
               regular = font(context, "regular.ttf", Typeface.NORMAL);
             }
@@ -159,7 +165,7 @@ jobs:
             }
 
             @Override protected void onDraw(Canvas canvas) {
-              face.draw(canvas, getWidth(), getHeight(), LocalDateTime.now(), battery, DateFormat.is24HourFormat(getContext()));
+              face.draw(canvas, getWidth(), getHeight(), LocalDateTime.now(), battery, DateFormat.is24HourFormat(getContext()), Face.style, Face.current());
             }
 
             @Override public boolean onTouchEvent(MotionEvent e) {
@@ -183,96 +189,455 @@ jobs:
 
           import android.graphics.Canvas;
           import android.graphics.Paint;
+          import android.graphics.Path;
           import android.graphics.Typeface;
           import java.time.LocalDate;
           import java.time.LocalDateTime;
           import java.time.format.DateTimeFormatter;
           import java.time.temporal.IsoFields;
           import java.util.Locale;
+          import java.util.Random;
 
-          /** Draws the clock. Change the colors here to retheme it. */
+          /** Draws every clock style. All measures are in units of 1/720 of the width. */
           class Face {
-            static final int BG = 0xFF1E1E2A, INK = 0xFFE6E3F2, SOFT = 0xFF8F8CA6, TRACK = 0xFF3D3D52;
-            static final int MAUVE = 0xFFC7A6F5, PEACH = 0xFFF5B58A, GREEN = 0xFFA8DBA0, TEAL = 0xFF7FBFC9, PINK = 0xFFF2A0C0, YELLOW = 0xFFF0D891, BLUE = 0xFF9DB8F7;
-            static final int[] WEEK = {PINK, PEACH, YELLOW, GREEN, TEAL, BLUE, MAUVE};
+            /** Add new ones at the end: the picker saves the place in this list. The numbers are places in Palette.ALL. */
+            static final String[] STYLES = {"fetch", "tty", "tiling", "matrix", "btop", "binary", "words", "neovim", "rings", "powerline", "pipes"};
+            static final int[] COLORS = {0, 1, 4, 10, 2, 5, 7, 3, 6, 8, 9};
+
+            /** The person's choice; palette -1 is the style's own. */
+            static int style = 0, palette = -1;
+            static Palette colors(int style, int palette) { return Palette.ALL[palette < 0 || palette >= Palette.ALL.length ? COLORS[style] : palette]; }
+            static Palette current() { return colors(style, palette); }
 
             final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
             final Typeface bold, regular;
             Canvas c;
-            float u;
+            Palette k;
+            float u, H, top;
+            LocalDateTime now;
+            LocalDate today;
+            String hh, mm, day, date;
+            int hour, minute, dow, week, batt;
+            float dayShare, weekShare, monthShare, yearShare;
 
             Face(Typeface bold, Typeface regular) { this.bold = bold; this.regular = regular; }
 
-            void text(String s, float x, float base, float size, int color, boolean b) {
-              p.setTypeface(b ? bold : regular); p.setTextSize(size * u); p.setColor(color); p.setTextAlign(Paint.Align.LEFT);
+            // ---- drawing helpers
+            void put(String s, float x, float base, float size, int color, boolean b, Paint.Align align) {
+              p.setStyle(Paint.Style.FILL); p.setTypeface(b ? bold : regular); p.setTextSize(size * u); p.setColor(color); p.setTextAlign(align);
               c.drawText(s, x * u, base * u, p);
             }
-            void centered(String s, float x, float base, float size, int color, boolean b) {
-              p.setTypeface(b ? bold : regular); p.setTextSize(size * u); p.setColor(color); p.setTextAlign(Paint.Align.CENTER);
-              c.drawText(s, x * u, base * u, p);
+            void text(String s, float x, float base, float size, int color, boolean b) { put(s, x, base, size, color, b, Paint.Align.LEFT); }
+            void centered(String s, float x, float base, float size, int color, boolean b) { put(s, x, base, size, color, b, Paint.Align.CENTER); }
+            void right(String s, float x, float base, float size, int color, boolean b) { put(s, x, base, size, color, b, Paint.Align.RIGHT); }
+            /** Pieces on one line: text, color, text, color. */
+            void run(float x, float base, float size, Object... parts) {
+              for (int i = 0; i < parts.length; i += 2) {
+                String s = (String) parts[i];
+                text(s, x, base, size, (Integer) parts[i + 1], false);
+                x += s.length() * size * 0.6f;
+              }
             }
             void box(float x, float y, float w, float h, float r, int color) {
-              p.setColor(color);
+              p.setStyle(Paint.Style.FILL); p.setColor(color);
               c.drawRoundRect(x * u, y * u, (x + w) * u, (y + h) * u, r * u, r * u, p);
             }
+            void frame(float x, float y, float w, float h, float r, float line, int color) {
+              p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(line * u); p.setColor(color);
+              c.drawRoundRect(x * u, y * u, (x + w) * u, (y + h) * u, r * u, r * u, p);
+            }
+            void arc(float cx, float cy, float r, float line, float share, int color) {
+              p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(line * u); p.setStrokeCap(Paint.Cap.ROUND); p.setColor(color);
+              c.drawArc((cx - r) * u, (cy - r) * u, (cx + r) * u, (cy + r) * u, -90, 360 * share, false, p);
+            }
+            void line(float x1, float y1, float x2, float y2, float line, int color) {
+              p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(line * u); p.setStrokeCap(Paint.Cap.ROUND); p.setColor(color);
+              c.drawLine(x1 * u, y1 * u, x2 * u, y2 * u, p);
+            }
+            static int fade(int color, float alpha) { return (color & 0xFFFFFF) | Math.round(255 * alpha) << 24; }
+            static String pc(float share) { return (int) (share * 100) + "%"; }
+            String battery() { return batt < 0 ? "?" : batt + "%"; }
+            float battShare() { return Math.max(0, batt) / 100f; }
 
-            /** All measures are in units of 1/720 of the screen's width. */
-            void draw(Canvas canvas, int width, int height, LocalDateTime now, int battery, boolean h24) {
-              c = canvas; u = width / 720f;
-              float H = height / u, top = Math.max(150, H * 0.1f);
-              LocalDate today = now.toLocalDate();
-              int dow = today.getDayOfWeek().getValue(), hour = now.getHour();
-              c.drawColor(BG);
+            /** A month: a row of letters, then the days, each row `row` high. */
+            void month(float x, float y, float w, float row, float size, int mark) {
+              int lead = today.withDayOfMonth(1).getDayOfWeek().getValue() - 1;
+              float cell = w / 7;
+              for (int i = 0; i < 7; i++) centered("mtwtfss".substring(i, i + 1), x + cell * (i + 0.5f), y, size, k.a[i], true);
+              for (int d = 1; d <= today.lengthOfMonth(); d++) {
+                int at = lead + d - 1;
+                float cx = x + cell * (at % 7 + 0.5f), base = y + (at / 7 + 1) * row;
+                boolean on = d == today.getDayOfMonth();
+                if (on) box(cx - size * 1.2f, base - size * 1.18f, size * 2.4f, size * 1.62f, 6, mark);
+                centered("" + d, cx, base, size, on ? k.bg : k.ink, on);
+              }
+            }
+            int monthRows() { return (today.withDayOfMonth(1).getDayOfWeek().getValue() - 1 + today.lengthOfMonth() + 6) / 7; }
 
-              text("~ $", 64, top, 32, GREEN, true);
-              text("date", 140, top, 32, INK, false);
+            void draw(Canvas canvas, int width, int height, LocalDateTime time, int battery, boolean h24, int style, Palette colors) {
+              c = canvas; k = colors; u = width / 720f; H = height / u; top = Math.max(150, H * 0.1f);
+              now = time; today = now.toLocalDate(); batt = battery;
+              hour = now.getHour(); minute = now.getMinute(); dow = today.getDayOfWeek().getValue(); week = today.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR);
+              hh = String.format(Locale.US, "%02d", h24 ? hour : (hour + 11) % 12 + 1);
+              mm = String.format(Locale.US, "%02d", minute);
+              day = say("EEE"); date = say("d MMM");
+              dayShare = (hour * 60 + minute) / 1440f;
+              weekShare = (dow - 1 + dayShare) / 7;
+              monthShare = (today.getDayOfMonth() - 1 + dayShare) / today.lengthOfMonth();
+              yearShare = (today.getDayOfYear() - 1 + dayShare) / today.lengthOfYear();
+              c.drawColor(k.bg);
+              switch (style) {
+                case 1: tty(); break;
+                case 2: tiling(); break;
+                case 3: matrix(); break;
+                case 4: btop(); break;
+                case 5: binary(); break;
+                case 6: words(); break;
+                case 7: neovim(); break;
+                case 8: rings(); break;
+                case 9: powerline(); break;
+                case 10: pipes(); break;
+                default: fetch();
+              }
+              if (style == 3 || style == 10) box(218, H - 116, 284, 48, 8, k.bg);
+              centered("swipe up to unlock", 360, H - 84, 24, k.soft, false);
+            }
+            String say(String pattern) { return today.format(DateTimeFormatter.ofPattern(pattern)).toLowerCase(); }
 
-              int h = h24 ? hour : (hour + 11) % 12 + 1;
-              text(String.format(Locale.US, "%02d", h), 56, top + 235, 230, MAUVE, true);
-              text(String.format(Locale.US, "%02d", now.getMinute()), 56, top + 450, 230, PEACH, true);
-
-              String[][] facts = {
-                {"day", today.format(DateTimeFormatter.ofPattern("EEE")).toLowerCase()},
-                {"date", today.format(DateTimeFormatter.ofPattern("d MMM")).toLowerCase()},
-                {"week", "" + today.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)},
-                {"year", today.getDayOfYear() * 100 / today.lengthOfYear() + "%"},
-                {"batt", battery < 0 ? "?" : battery + "%"}};
-              int[] keys = {PINK, YELLOW, GREEN, BLUE, MAUVE};
-              for (int i = 0; i < facts.length; i++) {
-                float y = top + 102 + i * 66;
-                text(facts[i][0], 396, y, 34, keys[i], true);
-                text(facts[i][1], 506, y, 34, INK, false);
+            // ---- 0: a fetch column, the hours as bars, a month
+            void fetch() {
+              text("~ $", 64, top, 32, k.a[3], true);
+              text("date", 140, top, 32, k.ink, false);
+              text(hh, 56, top + 235, 230, k.a[6], true);
+              text(mm, 56, top + 450, 230, k.a[1], true);
+              String[] keys = {"day", "date", "week", "year", "batt"}, values = {day, date, "" + week, pc(yearShare), battery()};
+              int[] tint = {0, 2, 3, 5, 6};
+              for (int i = 0; i < 5; i++) {
+                text(keys[i], 396, top + 102 + i * 66, 34, k.a[tint[i]], true);
+                text(values[i], 506, top + 102 + i * 66, 34, k.ink, false);
               }
               for (int i = 0; i < 7; i++) {
                 boolean on = i + 1 == dow;
-                box(396 + i * 37.5f, top + (on ? 418 : 432), 31, on ? 32 : 18, 4, on ? WEEK[i] : (WEEK[i] & 0xFFFFFF) | 0x66000000);
+                box(396 + i * 37.5f, top + (on ? 418 : 432), 31, on ? 32 : 18, 4, on ? k.a[i] : fade(k.a[i], 0.4f));
               }
-
-              // The hours of the day, then the month. Short screens leave out the month.
-              LocalDate first = today.withDayOfMonth(1);
-              int lead = first.getDayOfWeek().getValue() - 1, rows = (lead + today.lengthOfMonth() + 6) / 7;
-              float calTop = H - 190 - (rows + 2) * 48, barBase = calTop - 74, barHigh = Math.min(240, barBase - (top + 500));
-              boolean cal = barHigh >= 110;
-              if (!cal) { barBase = H - 260; barHigh = Math.min(260, barBase - (top + 500)); }
+              float calTop = H - 190 - (monthRows() + 2) * 48, base = calTop - 74, high = Math.min(240, base - (top + 500));
+              boolean cal = high >= 110;
+              if (!cal) { base = H - 260; high = Math.min(260, base - (top + 500)); }
+              hours(64, base, 592, high);
+              if (cal) {
+                text("~ $", 64, calTop, 32, k.a[3], true);
+                text("cal", 140, calTop, 32, k.ink, false);
+                month(64, calTop + 54, 592, 48, 28, k.a[1]);
+              }
+            }
+            void hours(float x, float base, float w, float high) {
+              float pitch = w / 23.75f;
               for (int i = 0; i < 24; i++) {
                 double s = Math.sin(Math.PI * (i + 0.5) / 24);
-                float high = (float) (barHigh * (0.2 + 0.8 * s * s));
-                box(64 + i * 24.9f, barBase - high, 18.6f, high, 3, i < hour ? TEAL : i == hour ? PEACH : TRACK);
+                float h = (float) (high * (0.2 + 0.8 * s * s));
+                box(x + i * pitch, base - h, pitch * 0.75f, h, 3, i < hour ? k.a[4] : i == hour ? k.a[1] : k.track);
               }
-              if (cal) {
-                text("~ $", 64, calTop, 32, GREEN, true);
-                text("cal", 140, calTop, 32, INK, false);
-                float cell = 592 / 7f;
-                for (int i = 0; i < 7; i++) centered("mtwtfss".substring(i, i + 1), 64 + cell * (i + 0.5f), calTop + 54, 28, WEEK[i], true);
-                for (int d = 1; d <= today.lengthOfMonth(); d++) {
-                  int at = lead + d - 1;
-                  float x = 64 + cell * (at % 7 + 0.5f), y = calTop + 54 + (at / 7 + 1) * 48;
-                  boolean on = d == today.getDayOfMonth();
-                  if (on) box(x - 34, y - 34, 68, 46, 6, PEACH);
-                  centered("" + d, x, y, 28, on ? BG : INK, on);
+            }
+
+            // ---- 1: tty-clock: digits out of blocks
+            static final String[] DIGITS = {"111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001",
+                "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111"};
+            void blocks(String two, float x, float y, float cell, int color) {
+              for (int n = 0; n < 2; n++) for (int i = 0; i < 15; i++) {
+                boolean on = DIGITS[two.charAt(n) - '0'].charAt(i) == '1';
+                box(x + (n * 4 + i % 3) * cell + 3, y + i / 3 * cell + 3, cell - 6, cell - 6, 4, on ? color : fade(k.track, 0.35f));
+              }
+            }
+            void tty() {
+              float room = H - 150 - (top - 40), cell = Math.min(76, (room - 190) / 11), x = 360 - cell * 3.5f, y = top - 40 + (room - cell * 11 - 170) / 2;
+              blocks(hh, x, y, cell, k.a[1]);
+              blocks(mm, x, y + cell * 6, cell, k.a[2]);
+              float base = y + cell * 11 + 86;
+              centered(say("EEEE") + ", " + date, 360, base, 38, k.ink, true);
+              centered("week " + week + "  batt " + battery(), 360, base + 58, 28, k.soft, false);
+            }
+
+            // ---- 2: a tiling window manager
+            void window(String title, float x, float y, float w, float h, int border) {
+              box(x, y, w, h, 14, k.panel);
+              frame(x, y, w, h, 14, 4, border);
+              text(title, x + 24, y + 40, 24, k.soft, false);
+            }
+            void meter(String name, String value, float share, float x, float y, float w, int color) {
+              text(name, x, y, 26, k.soft, false);
+              right(value, x + w, y, 26, k.ink, true);
+              box(x, y + 14, w, 12, 6, k.track);
+              box(x, y + 14, Math.max(12, w * Math.min(1, share)), 12, 6, color);
+            }
+            void tiling() {
+              float y = top - 50;
+              for (int i = 0; i < 7; i++) {
+                boolean on = i + 1 == dow;
+                if (on) box(28 + i * 50, y, 44, 44, 8, k.a[5]);
+                centered("" + (i + 1), 50 + i * 50, y + 32, 26, on ? k.bg : i + 1 < dow ? k.ink : k.soft, on);
+              }
+              right(battery(), 692, y + 32, 26, k.a[3], true);
+              y += 64;
+              float room = H - 140 - y - 32, h1 = room * 0.3f, h2 = Math.max(250, room * 0.24f), h3 = room - h1 - h2;
+              window("clock", 28, y, 664, h1, k.a[5]);
+              float size = Math.min(196, (h1 - 60) / 0.95f);
+              centered(hh + ":" + mm, 360, y + 48 + (h1 - 48) / 2 + size * 0.36f, size, k.ink, true);
+              y += h1 + 16;
+              window("date", 28, y, 324, h2, k.track);
+              text("" + today.getDayOfMonth(), 50, y + h2 / 2 + 62, 130, k.a[1], true);
+              right(day, 328, y + h2 / 2 + 10, 34, k.a[0], true);
+              right(say("MMM"), 328, y + h2 / 2 + 58, 34, k.ink, false);
+              window("stats", 368, y, 324, h2, k.track);
+              float s = (h2 - 60) / 3;
+              meter("day", pc(dayShare), dayShare, 392, y + 60 + s * 0.35f, 276, k.a[1]);
+              meter("year", pc(yearShare), yearShare, 392, y + 60 + s * 1.3f, 276, k.a[6]);
+              meter("batt", battery(), battShare(), 392, y + 60 + s * 2.25f, 276, k.a[3]);
+              y += h2 + 16;
+              window("cal", 28, y, 664, h3, k.track);
+              float row = Math.min(64, (h3 - 84) / (monthRows() + 0.6f));
+              month(52, y + 88 + (h3 - 88 - row * (monthRows() + 0.4f)) / 2, 616, row, 28, k.a[5]);
+            }
+
+            // ---- 3: falling glyphs
+            void matrix() {
+              Random r = new Random(today.toEpochDay() * 1440 + hour * 60 + minute);
+              String glyphs = "0123456789abcdef<>=+*#$%&/|{}[]:;";
+              int rows = (int) (H / 34) + 1;
+              for (int col = 0; col < 24; col++) for (int n = 0; n < 2; n++) {
+                int head = n * rows / 2 + r.nextInt(rows / 2 + 4), length = 7 + r.nextInt(12);
+                for (int i = 0; i < length; i++) {
+                  String g = "" + glyphs.charAt(r.nextInt(glyphs.length()));
+                  if (head - i < 0) continue;
+                  text(g, 6 + col * 30, 28 + (head - i) * 34, 28, i == 0 ? k.ink : fade(k.a[3], 0.85f * (1 - i / (float) length)), i == 0);
                 }
               }
-              centered("swipe up to unlock", 360, H - 84, 24, SOFT, false);
+              float y = H * 0.42f - 190;
+              box(40, y, 640, 380, 18, fade(k.bg, 0.94f));
+              frame(40, y, 640, 380, 18, 3, k.a[3]);
+              centered(hh + ":" + mm, 360, y + 212, 196, k.a[3], true);
+              centered(say("EEEE") + ", " + date, 360, y + 286, 34, k.ink, false);
+              centered("batt " + battery(), 360, y + 338, 28, k.soft, false);
+            }
+
+            // ---- 4: a system monitor
+            void pane(String title, float x, float y, float w, float h, int color) {
+              frame(x, y, w, h, 14, 3, color);
+              float t = title.length() * 15.6f + 20;
+              box(x + 28, y - 16, t, 32, 0, k.bg);
+              text(title, x + 38, y + 9, 26, color, true);
+            }
+            void btop() {
+              float y = top - 20, room = H - 150 - y - 80, h1 = room * 0.42f, h2 = Math.min(330, room * 0.3f), h3 = room - h1 - h2;
+              pane("time", 32, y, 656, h1, k.a[5]);
+              text(hh + ":" + mm, 56, y + 156, 146, k.ink, true);
+              right(day, 660, y + 88, 34, k.a[1], true);
+              right(date, 660, y + 136, 34, k.ink, false);
+              float cell = 592 / 48f, gh = h1 - 210;
+              for (int i = 0; i < 48; i++) {
+                double s = Math.sin(Math.PI * (i + 0.5) / 48);
+                int n = Math.max(1, Math.round((float) (gh / cell * (0.15 + 0.85 * s * s))));
+                boolean gone = i <= dayShare * 48;
+                for (int j = 0; j < n; j++) {
+                  float up = j * cell / gh;
+                  box(64 + i * cell, y + h1 - 26 - (j + 1) * cell, cell * 0.62f, cell * 0.62f, cell * 0.31f, !gone ? k.track : up < 0.4 ? k.a[3] : up < 0.72 ? k.a[2] : k.a[0]);
+                }
+              }
+              y += h1 + 40;
+              pane("used", 32, y, 656, h2, k.a[3]);
+              String[] names = {"day", "week", "month", "year", "batt"};
+              float[] share = {dayShare, weekShare, monthShare, yearShare, battShare()};
+              float step = (h2 - 30) / 5;
+              for (int i = 0; i < 5; i++) {
+                float base = y + 24 + step * (i + 0.62f);
+                text(names[i], 60, base, 28, k.ink, false);
+                for (int j = 0; j < 24; j++) {
+                  boolean on = j < share[i] * 24;
+                  box(170 + j * 17.2f, base - 20, 12, 22, 2, !on ? k.track : i == 4 ? k.a[4] : j < 12 ? k.a[3] : j < 19 ? k.a[2] : k.a[0]);
+                }
+                right(i == 4 ? battery() : pc(share[i]), 660, base, 28, k.ink, true);
+              }
+              y += h2 + 40;
+              pane("week " + week, 32, y, 656, h3, k.a[6]);
+              step = (h3 - 36) / 7;
+              for (int i = 0; i < 7; i++) {
+                LocalDate d = today.plusDays(i + 1 - dow);
+                boolean on = i + 1 == dow;
+                float base = y + 24 + step * (i + 0.66f), size = Math.min(28, step * 0.72f);
+                if (on) box(48, base - size * 1.05f, 624, size * 1.42f, 5, k.a[6]);
+                int color = on ? k.bg : i + 1 < dow ? k.soft : k.ink;
+                text(d.format(DateTimeFormatter.ofPattern("EEE")).toLowerCase(), 64, base, size, color, on);
+                text(d.format(DateTimeFormatter.ofPattern("d MMM")).toLowerCase(), 210, base, size, color, on);
+                right(i + 1 < dow ? "done" : on ? "running" : "waiting", 656, base, size, color, on);
+              }
+            }
+
+            // ---- 5: a binary clock, a digit a column
+            void binary() {
+              float room = H - 150 - (top - 40), step = Math.min(150, (room - 230) / 4), r = step * 0.38f, y = top - 40 + (room - step * 4 - 230) / 2 + step / 2;
+              float[] xs = {180, 316, 484, 620};
+              String all = hh + mm;
+              for (int i = 0; i < 4; i++) text("" + (8 >> i), 52, y + i * step + 11, 30, k.soft, false);
+              for (int n = 0; n < 4; n++) {
+                int v = all.charAt(n) - '0', color = n < 2 ? k.a[6] : k.a[4];
+                for (int i = 0; i < 4; i++) {
+                  boolean on = (v & (8 >> i)) != 0;
+                  if (on) box(xs[n] - r - 9, y + i * step - r - 9, r * 2 + 18, r * 2 + 18, r + 9, fade(color, 0.22f));
+                  box(xs[n] - r, y + i * step - r, r * 2, r * 2, r, on ? color : k.track);
+                }
+                centered("" + v, xs[n], y + step * 4 + 22, 92, k.ink, true);
+              }
+              float base = y + step * 4 + 112;
+              centered(say("EEEE") + ", " + date, 360, base, 34, k.a[2], false);
+              centered("batt " + battery(), 360, base + 50, 28, k.soft, false);
+            }
+
+            // ---- 6: the time in words
+            static final String[][] WORDS = {{"IT", "IS", "HALF"}, {"TWENTY", "FIVE"}, {"QUARTER", "TEN"}, {"PAST", "TO", "ONE"}, {"TWO", "THREE"},
+                {"FOUR", "FIVE"}, {"SIX", "SEVEN"}, {"EIGHT", "NINE"}, {"TEN", "ELEVEN"}, {"TWELVE", "OCLOCK"}};
+            static final int[] HOUR_AT = {90, 32, 40, 41, 50, 51, 60, 61, 70, 71, 80, 81};   // row and place of 12, 1, 2 ...
+            void words() {
+              int five = minute / 5, h = (hour + (five > 6 ? 1 : 0)) % 12, part = five > 6 ? 12 - five : five;
+              boolean[] lit = new boolean[100];
+              lit[0] = lit[1] = true;
+              lit[HOUR_AT[h]] = true;
+              if (part == 0) lit[91] = true; else lit[five > 6 ? 31 : 30] = true;
+              if (part == 1 || part == 5) lit[11] = true;
+              if (part == 2) lit[21] = true;
+              if (part == 3) lit[20] = true;
+              if (part == 4 || part == 5) lit[10] = true;
+              if (part == 6) lit[2] = true;
+              Random r = new Random(7);
+              float room = H - 150 - (top - 30), row = Math.min(92, (room - 150) / 10), y = top - 30 + (room - row * 10 - 150) / 2 + row * 0.7f, cell = 600 / 12f;
+              for (int i = 0; i < 10; i++) {
+                int free = 12;
+                for (String w : WORDS[i]) free -= w.length();
+                int col = 0;
+                for (int j = 0; j <= WORDS[i].length; j++) {
+                  int gap = j == WORDS[i].length ? 12 - col : r.nextInt(free + 1);
+                  for (int n = 0; n < gap; n++, col++) centered("" + (char) ('A' + r.nextInt(26)), 60 + (col + 0.5f) * cell, y + i * row, 40, k.track, false);
+                  free -= gap;
+                  if (j == WORDS[i].length) break;
+                  boolean on = lit[i * 10 + j];
+                  int color = !on ? k.track : i < 3 && j + i > 0 && !(i == 0 && j == 1) ? k.a[2] : i == 3 && j < 2 ? k.a[5] : i == 0 ? k.ink : i == 9 && j == 1 ? k.ink : k.a[0];
+                  for (char ch : WORDS[i][j].toCharArray()) centered("" + ch, 60 + (col++ + 0.5f) * cell, y + i * row, 40, color, on);
+                }
+              }
+              float base = y + row * 10 + 16;
+              centered(hh + ":" + mm, 360, base + 12, 64, k.ink, true);
+              centered(day + " " + date + "  batt " + battery(), 360, base + 70, 28, k.soft, false);
+            }
+
+            // ---- 7: an editor
+            void neovim() {
+              float y = top - 60;
+              box(0, y, 720, 52, 0, k.panel);
+              box(0, y, 230, 52, 0, k.bg);
+              text("clock.lua", 40, y + 36, 27, k.a[5], true);
+              text("cal.lua", 262, y + 36, 27, k.soft, false);
+              y += 52;
+              centered(hh + ":" + mm, 360, y + 220, 206, k.a[6], true);
+              y += 312;
+              int left = today.lengthOfYear() - today.getDayOfYear();
+              Object[][] code = {
+                {"local ", k.a[6], "now ", k.ink, "= {", k.soft},
+                {"  day  ", k.a[5], "= ", k.soft, "\"" + say("EEEE") + "\"", k.a[3], ",", k.soft},
+                {"  date ", k.a[5], "= ", k.soft, "\"" + say("d MMM yyyy") + "\"", k.a[3], ",", k.soft},
+                {"  week ", k.a[5], "= ", k.soft, "" + week, k.a[1], ",", k.soft},
+                {"  year ", k.a[5], "= ", k.soft, String.format(Locale.US, "%.2f", (int) (yearShare * 100) / 100f), k.a[1], ",", k.soft},
+                {"  batt ", k.a[5], "= ", k.soft, batt < 0 ? "nil" : "" + batt, k.a[1], ",", k.soft},
+                {"}", k.soft}, {"", k.ink},
+                {"-- " + left + (left == 1 ? " day" : " days") + " left in " + today.getYear(), k.soft},
+                {"return ", k.a[6], "now", k.ink}};
+              float end = H - 210, step = Math.min(56, (end - y) / 10.5f), size = Math.min(31, step * 0.62f);
+              int rows = (int) ((end - y) / step);
+              for (int i = 0; i < rows; i++) {
+                float base = y + step * (i + 0.7f);
+                if (i == 9) box(0, base - step * 0.7f, 720, step, 0, k.panel);
+                if (i < 10) { right("" + (i + 1), 72, base, size, i == 9 ? k.a[2] : k.soft, i == 9); run(100, base, size, code[i]); }
+                else text("~", 54, base, size, k.track, false);
+              }
+              y = H - 200;
+              box(0, y, 720, 50, 0, k.panel);
+              box(0, y, 160, 50, 0, k.a[5]);
+              text("NORMAL", 26, y + 35, 27, k.bg, true);
+              text("clock.lua", 184, y + 35, 27, k.ink, false);
+              right(pc(dayShare) + " of day", 696, y + 35, 27, k.a[3], false);
+            }
+
+            // ---- 8: conky rings
+            void rings() {
+              float room = H - 150 - (top - 40), cy = top - 40 + Math.max(310, room * 0.33f);
+              float[] share = {minute / 60f, dayShare, battShare()};
+              int[] tint = {3, 2, 5};
+              for (int i = 0; i < 3; i++) {
+                arc(360, cy, 290 - i * 42, 24, 1, k.panel);
+                if (share[i] > 0) arc(360, cy, 290 - i * 42, 24, share[i], k.a[tint[i]]);
+              }
+              centered(hh + ":" + mm, 360, cy + 26, 104, k.ink, true);
+              centered(day + " " + date, 360, cy + 80, 32, k.soft, false);
+              String[] names = {"hour gone", "day gone", "battery", "week", "year gone"}, values = {minute + " min", pc(dayShare), battery(), "" + week, pc(yearShare)};
+              int[] dots = {3, 2, 5, 0, 6};
+              float y = cy + 380, step = Math.min(80, (H - 160 - y) / 4.6f);
+              for (int i = 0; i < 5; i++) {
+                float base = y + i * step;
+                box(84, base - 21, 22, 22, 11, k.a[dots[i]]);
+                text(names[i], 130, base, 32, k.ink, false);
+                right(values[i], 636, base, 32, k.a[dots[i]], true);
+              }
+            }
+
+            // ---- 9: prompt ribbons, each as long as its share
+            void ribbon(float y, float h, float w, int color) {
+              p.setStyle(Paint.Style.FILL); p.setColor(color);
+              Path s = new Path();
+              s.moveTo(0, y * u); s.lineTo(w * u, y * u); s.lineTo((w + h * 0.36f) * u, (y + h / 2) * u); s.lineTo(w * u, (y + h) * u); s.lineTo(0, (y + h) * u); s.close();
+              c.drawPath(s, p);
+            }
+            void powerline() {
+              float y = top - 40, room = H - 160 - y, big = Math.min(290, room * 0.24f), low = (room - big * 2 - 100) / 5 - 14;
+              String[] two = {hh, mm};
+              float[] share = {dayShare, minute / 60f};
+              for (int i = 0; i < 2; i++) {
+                ribbon(y, big, 620, k.panel);
+                ribbon(y, big, 330 + 290 * share[i], k.a[i == 0 ? 5 : 4]);
+                text(two[i], 44, y + big / 2 + big * 0.31f, big * 0.86f, k.bg, true);
+                y += big + 14;
+              }
+              y += 14;
+              low = Math.min(low, 92);
+              String[] names = {say("EEEE"), date, "week " + week, "year " + pc(yearShare), "batt " + battery()};
+              float[] part = {weekShare, monthShare, week / 53f, yearShare, battShare()};
+              int[] tint = {1, 2, 3, 6, 0};
+              for (int i = 0; i < 5; i++) {
+                ribbon(y, low, 620, k.panel);
+                ribbon(y, low, 330 + 290 * part[i], k.a[tint[i]]);
+                text(names[i], 48, y + low / 2 + 12, 34, k.bg, true);
+                y += low + 14;
+              }
+            }
+
+            // ---- 10: pipes
+            void pipes() {
+              Random r = new Random(today.toEpochDay() * 1440 + hour * 60 + minute + 11);
+              int cols = 16, rows = (int) (H / 45);
+              for (int n = 0; n < 9; n++) {
+                int x = r.nextInt(cols), y = n * rows / 9 + r.nextInt(4), dir = r.nextInt(4), color = k.a[n % 7];
+                box(22 + x * 45 - 13, 22 + y * 45 - 13, 26, 26, 13, color);
+                for (int i = 0; i < 26; i++) {
+                  if (r.nextInt(3) == 0) dir = (dir + (r.nextBoolean() ? 1 : 3)) % 4;
+                  int length = 1 + r.nextInt(2), nx = x + (dir == 0 ? length : dir == 2 ? -length : 0), ny = y + (dir == 1 ? length : dir == 3 ? -length : 0);
+                  if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) { dir = (dir + 1) % 4; continue; }
+                  line(22 + x * 45, 22 + y * 45, 22 + nx * 45, 22 + ny * 45, 15, color);
+                  x = nx; y = ny;
+                }
+              }
+              float y = H * 0.44f - 330;
+              box(150, y, 420, 660, 22, k.bg);
+              frame(150, y, 420, 660, 22, 4, k.ink);
+              centered(hh, 360, y + 246, 260, k.a[5], true);
+              centered(mm, 360, y + 480, 260, k.a[1], true);
+              centered(day + " " + date, 360, y + 560, 36, k.ink, true);
+              centered("batt " + battery(), 360, y + 612, 28, k.soft, false);
             }
           }
           END_OF_FILE
@@ -296,6 +661,7 @@ jobs:
           public class LockActivity extends Activity {
             KeyguardManager keyguard;
             boolean preview;
+            ClockView clock;
             static boolean showing;
 
             final BroadcastReceiver state = new BroadcastReceiver() {
@@ -312,16 +678,14 @@ jobs:
               keyguard = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
               setShowWhenLocked(true);
               getWindow().setStatusBarColor(Color.TRANSPARENT);
-              getWindow().setNavigationBarColor(Face.BG);
               if (Build.VERSION.SDK_INT >= 28) {
                 WindowManager.LayoutParams p = getWindow().getAttributes();
                 p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
                 getWindow().setAttributes(p);
               }
-              ClockView clock = new ClockView(this, new Runnable() { @Override public void run() { unlock(); } });
+              clock = new ClockView(this, new Runnable() { @Override public void run() { unlock(); } });
               clock.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                   | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-              getWindow().getDecorView().setBackgroundColor(Face.BG);
               setContentView(clock);
               IntentFilter f = new IntentFilter(Intent.ACTION_USER_PRESENT);
               f.addAction(Intent.ACTION_SCREEN_ON);
@@ -335,7 +699,15 @@ jobs:
 
             @Override protected void onDestroy() { unregisterReceiver(state); super.onDestroy(); }
 
-            @Override protected void onResume() { super.onResume(); overridePendingTransition(0, 0); showing = true; }
+            @Override protected void onResume() {
+              super.onResume();
+              overridePendingTransition(0, 0);
+              showing = true;
+              int bg = Face.current().bg;   // the picker may have changed it
+              getWindow().setNavigationBarColor(bg);
+              getWindow().getDecorView().setBackgroundColor(bg);
+              clock.invalidate();
+            }
             @Override protected void onStop() { showing = false; super.onStop(); }
             @Override public void onBackPressed() { leave(); }
 
@@ -445,6 +817,7 @@ jobs:
 
           /** Setup: the permissions that a Poco wants, a preview, and the switch. */
           public class MainActivity extends Activity {
+            static final int BG = 0xFF1E1E2A, INK = 0xFFE6E3F2, SOFT = 0xFF8F8CA6, LINE = 0xFF4A4A62;
             Button power;
             LinearLayout list;
 
@@ -455,20 +828,23 @@ jobs:
               list.setOrientation(LinearLayout.VERTICAL);
               list.setPadding(pad, pad * 3, pad, pad * 2);
               ScrollView scroll = new ScrollView(this);
-              scroll.setBackgroundColor(Face.BG);
+              scroll.setBackgroundColor(BG);
               scroll.addView(list);
               setContentView(scroll);
 
-              say("~ $ ricelock", 26, Face.MAUVE);
-              boolean xiaomi = has("com.miui.securitycenter");
-              say("Do each step once, then turn it on.", 15, Face.INK);
-              add("1. Display over other apps", new Runnable() { @Override public void run() {
-                open(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, app())); } });
-              if (xiaomi) xiaomiSteps(); else otherSteps();
+              say("~ $ ricelock", 26, 0xFFC7A6F5);
+              add("Choose a clock", new Runnable() { @Override public void run() {
+                startActivity(new Intent(MainActivity.this, PickerActivity.class)); } });
               add("Preview", new Runnable() { @Override public void run() {
                 startActivity(new Intent(MainActivity.this, LockActivity.class).putExtra("preview", true)); } });
               power = add("", new Runnable() { @Override public void run() { toggle(); } });
-              say("Your PIN, fingerprint or face unlock stays on underneath. Swipe up to reach it.", 13, Face.SOFT);
+              say("Setup", 20, 0xFFC7A6F5);
+              boolean xiaomi = has("com.miui.securitycenter");
+              say("Do each step once, so that the phone lets the clock show.", 15, INK);
+              add("1. Display over other apps", new Runnable() { @Override public void run() {
+                open(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, app())); } });
+              if (xiaomi) xiaomiSteps(); else otherSteps();
+              say("Your PIN, fingerprint or face unlock stays on underneath. Swipe up to reach it.", 13, SOFT);
               if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 1);
             }
 
@@ -482,7 +858,7 @@ jobs:
               add("2. Other permissions", new Runnable() { @Override public void run() {
                 open(new Intent("miui.intent.action.APP_PERM_EDITOR").putExtra("extra_pkgname", getPackageName())
                     .setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")); } });
-              say("Allow: Show on Lock screen, and Display pop-up windows while running in the background.", 13, Face.SOFT);
+              say("Allow: Show on Lock screen, and Display pop-up windows while running in the background.", 13, SOFT);
               add("3. Autostart", new Runnable() { @Override public void run() {
                 open(new Intent().setComponent(new ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"))); } });
               add("4. Battery saver: No restrictions", new Runnable() { @Override public void run() { open(details()); } });
@@ -493,7 +869,7 @@ jobs:
               add("2. Battery: don't optimize", new Runnable() { @Override public void run() {
                 open(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, app())); } });
               add("3. App info", new Runnable() { @Override public void run() { open(details()); } });
-              say("In Battery usage, allow auto launch and background activity. In Permissions, allow lock screen or pop-up windows. Skip what this phone does not list.", 13, Face.SOFT);
+              say("In Battery usage, allow auto launch and background activity. In Permissions, allow lock screen or pop-up windows. Skip what this phone does not list.", 13, SOFT);
             }
 
             @Override protected void onResume() {
@@ -531,6 +907,162 @@ jobs:
               b.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { what.run(); } });
               list.addView(b);
               return b;
+            }
+          }
+          END_OF_FILE
+          mkdir -p app/src/ricelock
+          cat > app/src/ricelock/Palette.java <<'END_OF_FILE'
+          package ricelock;
+
+          /** A color theme: ground, panel, text, soft text, quiet marks, and 7 accents from red to purple. */
+          class Palette {
+            final String name;
+            final int bg, panel, ink, soft, track;
+            final int[] a = new int[7];
+
+            Palette(String name, int... c) {
+              this.name = name;
+              bg = c[0] | 0xFF000000; panel = c[1] | 0xFF000000; ink = c[2] | 0xFF000000; soft = c[3] | 0xFF000000; track = c[4] | 0xFF000000;
+              for (int i = 0; i < 7; i++) a[i] = c[5 + i] | 0xFF000000;
+            }
+
+            /** Add new ones at the end: the picker saves the place in this list. */
+            static final Palette[] ALL = {
+              new Palette("Pastel", 0x1E1E2A, 0x2A2A3A, 0xE6E3F2, 0x8F8CA6, 0x3D3D52, 0xF2A0C0, 0xF5B58A, 0xF0D891, 0xA8DBA0, 0x7FBFC9, 0x9DB8F7, 0xC7A6F5),
+              new Palette("Gruvbox", 0x282828, 0x3C3836, 0xEBDBB2, 0xA89984, 0x504945, 0xFB4934, 0xFE8019, 0xFABD2F, 0xB8BB26, 0x8EC07C, 0x83A598, 0xD3869B),
+              new Palette("Nord", 0x2E3440, 0x3B4252, 0xECEFF4, 0x9AA5B8, 0x4C566A, 0xBF616A, 0xD08770, 0xEBCB8B, 0xA3BE8C, 0x88C0D0, 0x81A1C1, 0xB48EAD),
+              new Palette("Catppuccin", 0x1E1E2E, 0x313244, 0xCDD6F4, 0x9399B2, 0x45475A, 0xF38BA8, 0xFAB387, 0xF9E2AF, 0xA6E3A1, 0x94E2D5, 0x89B4FA, 0xCBA6F7),
+              new Palette("Tokyo Night", 0x1A1B26, 0x24283B, 0xC0CAF5, 0x828BB8, 0x3B4261, 0xF7768E, 0xFF9E64, 0xE0AF68, 0x9ECE6A, 0x73DACA, 0x7AA2F7, 0xBB9AF7),
+              new Palette("Dracula", 0x282A36, 0x343746, 0xF8F8F2, 0x929CC4, 0x44475A, 0xFF5555, 0xFFB86C, 0xF1FA8C, 0x50FA7B, 0x8BE9FD, 0xBD93F9, 0xFF79C6),
+              new Palette("Everforest", 0x2D353B, 0x3D484D, 0xD3C6AA, 0x9DA9A0, 0x4F5B58, 0xE67E80, 0xE69875, 0xDBBC7F, 0xA7C080, 0x83C092, 0x7FBBB3, 0xD699B6),
+              new Palette("Rose Pine", 0x191724, 0x26233A, 0xE0DEF4, 0x908CAA, 0x403D52, 0xEB6F92, 0xEBBCBA, 0xF6C177, 0x9CCFD8, 0x3E8FB0, 0xC4A7E7, 0xEBBCBA),
+              new Palette("Solarized", 0x002B36, 0x073642, 0xEEE8D5, 0x93A1A1, 0x1F4E5A, 0xDC322F, 0xCB4B16, 0xB58900, 0x859900, 0x2AA198, 0x268BD2, 0xD33682),
+              new Palette("Kanagawa", 0x1F1F28, 0x2A2A37, 0xDCD7BA, 0x9A9A8E, 0x43435A, 0xE46876, 0xFFA066, 0xE6C384, 0x98BB6C, 0x7AA89F, 0x7E9CD8, 0x957FB8),
+              new Palette("Phosphor", 0x040A06, 0x0C1C10, 0xD2FFDA, 0x4FA864, 0x15401F, 0x7DFFA0, 0x5CF58A, 0xA8FFB8, 0x39E667, 0x2FCF5C, 0x4FDC80, 0x8AFFB0),
+              new Palette("Amber", 0x120B02, 0x241604, 0xFFE3B0, 0xB07A2C, 0x4A2F0A, 0xFF8A1F, 0xFFB000, 0xFFD060, 0xFFC030, 0xE89A10, 0xFFA83A, 0xFFBE5C),
+              new Palette("Mono", 0x000000, 0x161616, 0xF2F2F2, 0x8A8A8A, 0x333333, 0xFFFFFF, 0xE0E0E0, 0xC8C8C8, 0xF2F2F2, 0xB4B4B4, 0xD4D4D4, 0xFFFFFF),
+            };
+          }
+          END_OF_FILE
+          mkdir -p app/src/ricelock
+          cat > app/src/ricelock/PickerActivity.java <<'END_OF_FILE'
+          package ricelock;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.graphics.Canvas;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.text.format.DateFormat;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.HorizontalScrollView;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.time.LocalDateTime;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Pick a clock and its colors. A tap saves at once; the next lock shows it. */
+          public class PickerActivity extends Activity {
+            final List<View> all = new ArrayList<View>();
+            float dp;
+
+            @Override protected void onCreate(Bundle saved) {
+              super.onCreate(saved);
+              ClockView.warm(this);
+              ClockView.level(registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED)));
+              dp = getResources().getDisplayMetrics().density;
+              LinearLayout page = new LinearLayout(this);
+              page.setOrientation(LinearLayout.VERTICAL);
+              page.setBackgroundColor(MainActivity.BG);
+              page.setFitsSystemWindows(true);
+
+              page.addView(label("Colors"));
+              LinearLayout chips = new LinearLayout(this);
+              chips.setPadding(px(12), 0, px(12), 0);
+              for (int i = -1; i < Palette.ALL.length; i++) chips.addView(new Chip(this, i), new LinearLayout.LayoutParams(px(84), px(74)));
+              HorizontalScrollView strip = new HorizontalScrollView(this);
+              strip.setHorizontalScrollBarEnabled(false);
+              strip.addView(chips);
+              page.addView(strip);
+
+              page.addView(label("Clock"));
+              LinearLayout grid = new LinearLayout(this);
+              grid.setOrientation(LinearLayout.VERTICAL);
+              grid.setPadding(px(12), 0, px(12), px(12));
+              int w = (getResources().getDisplayMetrics().widthPixels - px(24)) / 2, h = Math.round((w - px(16)) * 2.1f) + px(44);
+              for (int i = 0; i < Face.STYLES.length; i += 2) {
+                LinearLayout row = new LinearLayout(this);
+                row.addView(new Thumb(this, i), new LinearLayout.LayoutParams(w, h));
+                if (i + 1 < Face.STYLES.length) row.addView(new Thumb(this, i + 1), new LinearLayout.LayoutParams(w, h));
+                grid.addView(row);
+              }
+              ScrollView scroll = new ScrollView(this);
+              scroll.addView(grid);
+              page.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+
+              Button preview = new Button(this);
+              preview.setText("Preview full screen"); preview.setAllCaps(false); preview.setTypeface(Typeface.MONOSPACE);
+              preview.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
+                startActivity(new Intent(PickerActivity.this, LockActivity.class).putExtra("preview", true)); } });
+              page.addView(preview);
+              setContentView(page);
+            }
+
+            int px(float v) { return Math.round(v * dp); }
+
+            TextView label(String s) {
+              TextView t = new TextView(this);
+              t.setText(s); t.setTextSize(17); t.setTextColor(MainActivity.INK); t.setTypeface(Typeface.MONOSPACE); t.setPadding(px(20), px(14), px(20), px(8));
+              return t;
+            }
+
+            void choose(int style, int palette) {
+              Face.style = style; Face.palette = palette;
+              getSharedPreferences("app", MODE_PRIVATE).edit().putInt("style", style).putInt("palette", palette).apply();
+              for (View v : all) v.invalidate();
+            }
+
+            /** A tile that draws itself, in the units of Face: 720 across. */
+            abstract class Tile extends View implements View.OnClickListener {
+              final Face face = new Face(ClockView.bold, ClockView.regular);
+              Tile(Context c, String says) { super(c); setContentDescription(says); setOnClickListener(this); all.add(this); }
+            }
+
+            class Chip extends Tile {
+              final int at;
+              Chip(Context c, int at) { super(c, at < 0 ? "Each clock's own colors" : Palette.ALL[at].name + " colors"); this.at = at; }
+              @Override public void onClick(View v) { choose(Face.style, at); }
+              @Override protected void onDraw(Canvas canvas) {
+                Palette k = Face.colors(Face.style, at);
+                face.c = canvas; face.u = getWidth() / 720f;
+                face.box(50, 40, 620, 330, 70, k.bg);
+                if (Face.palette == at) face.frame(50, 40, 620, 330, 70, 26, MainActivity.INK); else face.frame(50, 40, 620, 330, 70, 8, MainActivity.LINE);
+                for (int i = 0; i < 4; i++) face.box(128 + i * 122, 155, 98, 98, 49, k.a[new int[] {0, 2, 3, 5}[i]]);
+                face.centered(at < 0 ? "Own" : k.name, 360, 500, 96, Face.palette == at ? MainActivity.INK : MainActivity.SOFT, Face.palette == at);
+              }
+            }
+
+            class Thumb extends Tile {
+              final int at;
+              Thumb(Context c, int at) { super(c, Face.STYLES[at] + " clock"); this.at = at; }
+              @Override public void onClick(View v) { choose(at, Face.palette); }
+              @Override protected void onDraw(Canvas canvas) {
+                int w = getWidth() - px(16), h = getHeight() - px(44);
+                canvas.save();
+                canvas.translate(px(8), px(8));
+                canvas.clipRect(0, 0, w, h);
+                face.draw(canvas, w, h, LocalDateTime.now(), ClockView.battery, DateFormat.is24HourFormat(getContext()), at, Face.colors(at, Face.palette));
+                canvas.restore();
+                boolean on = Face.style == at;
+                face.c = canvas; face.u = dp;
+                face.frame(6, 6, w / dp + 4, h / dp + 4, 6, on ? 3 : 1, on ? MainActivity.INK : MainActivity.LINE);
+                face.centered(Face.STYLES[at], getWidth() / dp / 2, h / dp + 31, 14, on ? MainActivity.INK : MainActivity.SOFT, on);
+              }
             }
           }
           END_OF_FILE
