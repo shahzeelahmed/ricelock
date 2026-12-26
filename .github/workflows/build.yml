@@ -1,0 +1,494 @@
+# Rice Lock: a terminal clock over the lock screen. This one file holds the whole app and builds it.
+name: Build Rice Lock
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: build
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Write the app
+        run: |
+          mkdir -p app
+          cat > app/AndroidManifest.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ricelock" android:versionCode="1" android:versionName="1.0">
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <application android:label="Rice Lock" android:icon="@drawable/icon" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name="ricelock.MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name="ricelock.LockActivity" android:exported="false" android:showWhenLocked="true" android:launchMode="singleInstance"
+                android:taskAffinity="" android:excludeFromRecents="true" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|keyboardHidden|uiMode"/>
+              <service android:name="ricelock.LockService" android:exported="false" android:foregroundServiceType="specialUse">
+                <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Shows a clock when the screen locks"/>
+              </service>
+              <receiver android:name="ricelock.BootReceiver" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                  <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                </intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          END_OF_FILE
+          mkdir -p app/res/drawable
+          cat > app/res/drawable/icon.xml <<'END_OF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#1E1E2A" android:pathData="M0,0h108v108h-108z"/>
+            <path android:fillColor="#7FBFC9" android:pathData="M26,62h8v14h-8zM38,50h8v26h-8zM50,38h8v38h-8zM62,50h8v26h-8z"/>
+            <path android:fillColor="#F5B58A" android:pathData="M74,62h8v14h-8z"/>
+          </vector>
+          END_OF_FILE
+          mkdir -p app/src/ricelock
+          cat > app/src/ricelock/BootReceiver.java <<'END_OF_FILE'
+          package ricelock;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class BootReceiver extends BroadcastReceiver {
+            @Override public void onReceive(Context c, Intent i) {
+              if (LockService.enabled(c)) c.startForegroundService(new Intent(c, LockService.class));
+            }
+          }
+          END_OF_FILE
+          mkdir -p app/src/ricelock
+          cat > app/src/ricelock/ClockView.java <<'END_OF_FILE'
+          package ricelock;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.graphics.Canvas;
+          import android.graphics.Typeface;
+          import android.os.BatteryManager;
+          import android.text.format.DateFormat;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import java.time.LocalDateTime;
+
+          class ClockView extends View {
+            final Face face;
+            final Runnable onSwipe;
+            int battery = -1;
+            float downY;
+
+            final BroadcastReceiver ticks = new BroadcastReceiver() {
+              @Override public void onReceive(Context context, Intent i) {
+                if (Intent.ACTION_BATTERY_CHANGED.equals(i.getAction())) {
+                  int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                  battery = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / Math.max(1, scale);
+                }
+                invalidate();
+              }
+            };
+
+            ClockView(Context context, Runnable onSwipe) {
+              super(context);
+              this.onSwipe = onSwipe;
+              face = new Face(font(context, "bold.ttf", Typeface.BOLD), font(context, "regular.ttf", Typeface.NORMAL));
+            }
+
+            static Typeface font(Context context, String name, int style) {
+              try { return Typeface.createFromAsset(context.getAssets(), name); }
+              catch (RuntimeException e) { return Typeface.create(Typeface.MONOSPACE, style); }
+            }
+
+            @Override protected void onAttachedToWindow() {
+              super.onAttachedToWindow();
+              IntentFilter f = new IntentFilter(Intent.ACTION_TIME_TICK);
+              f.addAction(Intent.ACTION_TIME_CHANGED);
+              f.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+              f.addAction(Intent.ACTION_SCREEN_ON);
+              f.addAction(Intent.ACTION_BATTERY_CHANGED);
+              getContext().registerReceiver(ticks, f);
+            }
+
+            @Override protected void onDetachedFromWindow() {
+              getContext().unregisterReceiver(ticks);
+              super.onDetachedFromWindow();
+            }
+
+            @Override protected void onDraw(Canvas canvas) {
+              face.draw(canvas, getWidth(), getHeight(), LocalDateTime.now(), battery, DateFormat.is24HourFormat(getContext()));
+            }
+
+            @Override public boolean onTouchEvent(MotionEvent e) {
+              float moved = e.getRawY() - downY;
+              switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN: downY = e.getRawY(); break;
+                case MotionEvent.ACTION_MOVE: setTranslationY(Math.min(0, moved) / 2); break;
+                case MotionEvent.ACTION_UP:
+                  animate().translationY(0).setDuration(150).start();
+                  if (moved < -getHeight() / 10f) onSwipe.run();
+                  break;
+                case MotionEvent.ACTION_CANCEL: animate().translationY(0).setDuration(150).start(); break;
+              }
+              return true;
+            }
+          }
+          END_OF_FILE
+          mkdir -p app/src/ricelock
+          cat > app/src/ricelock/Face.java <<'END_OF_FILE'
+          package ricelock;
+
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Typeface;
+          import java.time.LocalDate;
+          import java.time.LocalDateTime;
+          import java.time.format.DateTimeFormatter;
+          import java.time.temporal.IsoFields;
+          import java.util.Locale;
+
+          /** Draws the clock. Change the colors here to retheme it. */
+          class Face {
+            static final int BG = 0xFF1E1E2A, INK = 0xFFE6E3F2, SOFT = 0xFF8F8CA6, TRACK = 0xFF3D3D52;
+            static final int MAUVE = 0xFFC7A6F5, PEACH = 0xFFF5B58A, GREEN = 0xFFA8DBA0, TEAL = 0xFF7FBFC9, PINK = 0xFFF2A0C0, YELLOW = 0xFFF0D891, BLUE = 0xFF9DB8F7;
+            static final int[] WEEK = {PINK, PEACH, YELLOW, GREEN, TEAL, BLUE, MAUVE};
+
+            final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            final Typeface bold, regular;
+            Canvas c;
+            float u;
+
+            Face(Typeface bold, Typeface regular) { this.bold = bold; this.regular = regular; }
+
+            void text(String s, float x, float base, float size, int color, boolean b) {
+              p.setTypeface(b ? bold : regular); p.setTextSize(size * u); p.setColor(color); p.setTextAlign(Paint.Align.LEFT);
+              c.drawText(s, x * u, base * u, p);
+            }
+            void centered(String s, float x, float base, float size, int color, boolean b) {
+              p.setTypeface(b ? bold : regular); p.setTextSize(size * u); p.setColor(color); p.setTextAlign(Paint.Align.CENTER);
+              c.drawText(s, x * u, base * u, p);
+            }
+            void box(float x, float y, float w, float h, float r, int color) {
+              p.setColor(color);
+              c.drawRoundRect(x * u, y * u, (x + w) * u, (y + h) * u, r * u, r * u, p);
+            }
+
+            /** All measures are in units of 1/720 of the screen's width. */
+            void draw(Canvas canvas, int width, int height, LocalDateTime now, int battery, boolean h24) {
+              c = canvas; u = width / 720f;
+              float H = height / u, top = Math.max(150, H * 0.1f);
+              LocalDate today = now.toLocalDate();
+              int dow = today.getDayOfWeek().getValue(), hour = now.getHour();
+              c.drawColor(BG);
+
+              text("~ $", 64, top, 32, GREEN, true);
+              text("date", 140, top, 32, INK, false);
+
+              int h = h24 ? hour : (hour + 11) % 12 + 1;
+              text(String.format(Locale.US, "%02d", h), 56, top + 235, 230, MAUVE, true);
+              text(String.format(Locale.US, "%02d", now.getMinute()), 56, top + 450, 230, PEACH, true);
+
+              String[][] facts = {
+                {"day", today.format(DateTimeFormatter.ofPattern("EEE")).toLowerCase()},
+                {"date", today.format(DateTimeFormatter.ofPattern("d MMM")).toLowerCase()},
+                {"week", "" + today.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)},
+                {"year", today.getDayOfYear() * 100 / today.lengthOfYear() + "%"},
+                {"batt", battery < 0 ? "?" : battery + "%"}};
+              int[] keys = {PINK, YELLOW, GREEN, BLUE, MAUVE};
+              for (int i = 0; i < facts.length; i++) {
+                float y = top + 102 + i * 66;
+                text(facts[i][0], 396, y, 34, keys[i], true);
+                text(facts[i][1], 506, y, 34, INK, false);
+              }
+              for (int i = 0; i < 7; i++) {
+                boolean on = i + 1 == dow;
+                box(396 + i * 37.5f, top + (on ? 418 : 432), 31, on ? 32 : 18, 4, on ? WEEK[i] : (WEEK[i] & 0xFFFFFF) | 0x66000000);
+              }
+
+              // The hours of the day, then the month. Short screens leave out the month.
+              LocalDate first = today.withDayOfMonth(1);
+              int lead = first.getDayOfWeek().getValue() - 1, rows = (lead + today.lengthOfMonth() + 6) / 7;
+              float calTop = H - 190 - (rows + 2) * 48, barBase = calTop - 74, barHigh = Math.min(240, barBase - (top + 500));
+              boolean cal = barHigh >= 110;
+              if (!cal) { barBase = H - 260; barHigh = Math.min(260, barBase - (top + 500)); }
+              for (int i = 0; i < 24; i++) {
+                double s = Math.sin(Math.PI * (i + 0.5) / 24);
+                float high = (float) (barHigh * (0.2 + 0.8 * s * s));
+                box(64 + i * 24.9f, barBase - high, 18.6f, high, 3, i < hour ? TEAL : i == hour ? PEACH : TRACK);
+              }
+              if (cal) {
+                text("~ $", 64, calTop, 32, GREEN, true);
+                text("cal", 140, calTop, 32, INK, false);
+                float cell = 592 / 7f;
+                for (int i = 0; i < 7; i++) centered("mtwtfss".substring(i, i + 1), 64 + cell * (i + 0.5f), calTop + 54, 28, WEEK[i], true);
+                for (int d = 1; d <= today.lengthOfMonth(); d++) {
+                  int at = lead + d - 1;
+                  float x = 64 + cell * (at % 7 + 0.5f), y = calTop + 54 + (at / 7 + 1) * 48;
+                  boolean on = d == today.getDayOfMonth();
+                  if (on) box(x - 34, y - 34, 68, 46, 6, PEACH);
+                  centered("" + d, x, y, 28, on ? BG : INK, on);
+                }
+              }
+              centered("swipe up to unlock", 360, H - 84, 24, SOFT, false);
+            }
+          }
+          END_OF_FILE
+          mkdir -p app/src/ricelock
+          cat > app/src/ricelock/LockActivity.java <<'END_OF_FILE'
+          package ricelock;
+
+          import android.app.Activity;
+          import android.app.KeyguardManager;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+
+          /** Lies over the phone's own lock screen. It never replaces the PIN or fingerprint: a swipe asks for them. */
+          public class LockActivity extends Activity {
+            KeyguardManager keyguard;
+            boolean preview;
+
+            final BroadcastReceiver state = new BroadcastReceiver() {
+              @Override public void onReceive(Context context, Intent i) {
+                if (preview) return;
+                // Unlocked (by fingerprint or face), or woken before the phone had locked: get out of the way.
+                if (Intent.ACTION_USER_PRESENT.equals(i.getAction()) || !keyguard.isKeyguardLocked()) finish();
+              }
+            };
+
+            @Override protected void onCreate(Bundle saved) {
+              super.onCreate(saved);
+              preview = getIntent().getBooleanExtra("preview", false);
+              keyguard = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+              setShowWhenLocked(true);
+              getWindow().setStatusBarColor(Color.TRANSPARENT);
+              getWindow().setNavigationBarColor(Face.BG);
+              if (Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams p = getWindow().getAttributes();
+                p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                getWindow().setAttributes(p);
+              }
+              ClockView clock = new ClockView(this, new Runnable() { @Override public void run() { unlock(); } });
+              clock.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                  | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              getWindow().getDecorView().setBackgroundColor(Face.BG);
+              setContentView(clock);
+              IntentFilter f = new IntentFilter(Intent.ACTION_USER_PRESENT);
+              f.addAction(Intent.ACTION_SCREEN_ON);
+              registerReceiver(state, f);
+            }
+
+            @Override protected void onNewIntent(Intent i) {
+              super.onNewIntent(i);
+              preview = i.getBooleanExtra("preview", false);
+            }
+
+            @Override protected void onDestroy() { unregisterReceiver(state); super.onDestroy(); }
+
+            void unlock() {
+              if (preview || !keyguard.isKeyguardLocked()) { finish(); return; }
+              keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
+                @Override public void onDismissSucceeded() { finish(); }
+                @Override public void onDismissError() { finish(); }   // shows the phone's own lock screen
+              });
+            }
+          }
+          END_OF_FILE
+          mkdir -p app/src/ricelock
+          cat > app/src/ricelock/LockService.java <<'END_OF_FILE'
+          package ricelock;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.media.AudioManager;
+          import android.os.IBinder;
+
+          /** Android tells only a running app that the screen went off, so this stays on with a quiet notification. */
+          public class LockService extends Service {
+            final BroadcastReceiver off = new BroadcastReceiver() {
+              @Override public void onReceive(Context context, Intent i) {
+                AudioManager audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (audio.getMode() != AudioManager.MODE_NORMAL) return;   // a call: the screen goes off at the ear
+                try {
+                  startActivity(new Intent(LockService.this, LockActivity.class)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+                } catch (RuntimeException e) { android.util.Log.w("RiceLock", e); }
+              }
+            };
+
+            static boolean enabled(Context c) { return c.getSharedPreferences("app", MODE_PRIVATE).getBoolean("on", false); }
+
+            @Override public void onCreate() {
+              super.onCreate();
+              NotificationManager m = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+              m.createNotificationChannel(new NotificationChannel("run", "Running", NotificationManager.IMPORTANCE_MIN));
+              Notification n = new Notification.Builder(this, "run").setSmallIcon(android.R.drawable.ic_lock_idle_lock).setContentTitle("Rice Lock is on")
+                  .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE)).build();
+              startForeground(1, n);
+              registerReceiver(off, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+            }
+
+            @Override public int onStartCommand(Intent i, int flags, int id) { return START_STICKY; }
+            @Override public void onDestroy() { unregisterReceiver(off); super.onDestroy(); }
+            @Override public IBinder onBind(Intent i) { return null; }
+          }
+          END_OF_FILE
+          mkdir -p app/src/ricelock
+          cat > app/src/ricelock/MainActivity.java <<'END_OF_FILE'
+          package ricelock;
+
+          import android.app.Activity;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          /** Setup: the permissions that a Poco wants, a preview, and the switch. */
+          public class MainActivity extends Activity {
+            Button power;
+            LinearLayout list;
+
+            @Override protected void onCreate(Bundle saved) {
+              super.onCreate(saved);
+              int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+              list = new LinearLayout(this);
+              list.setOrientation(LinearLayout.VERTICAL);
+              list.setPadding(pad, pad * 3, pad, pad * 2);
+              ScrollView scroll = new ScrollView(this);
+              scroll.setBackgroundColor(Face.BG);
+              scroll.addView(list);
+              setContentView(scroll);
+
+              say("~ $ ricelock", 26, Face.MAUVE);
+              say("Do steps 1 to 4 once, then turn it on.", 15, Face.INK);
+              add("1. Display over other apps", new Runnable() { @Override public void run() {
+                open(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, app())); } });
+              add("2. Other permissions", new Runnable() { @Override public void run() {
+                open(new Intent("miui.intent.action.APP_PERM_EDITOR").putExtra("extra_pkgname", getPackageName())
+                    .setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")); } });
+              say("Allow: Show on Lock screen, and Display pop-up windows while running in the background.", 13, Face.SOFT);
+              add("3. Autostart", new Runnable() { @Override public void run() {
+                open(new Intent().setComponent(new ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"))); } });
+              add("4. Battery saver: No restrictions", new Runnable() { @Override public void run() { open(details()); } });
+              add("Preview", new Runnable() { @Override public void run() {
+                startActivity(new Intent(MainActivity.this, LockActivity.class).putExtra("preview", true)); } });
+              power = add("", new Runnable() { @Override public void run() { toggle(); } });
+              say("Your PIN, fingerprint or face unlock stays on underneath. Swipe up to reach it.", 13, Face.SOFT);
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+
+            @Override protected void onResume() {
+              super.onResume();
+              if (LockService.enabled(this)) startForegroundService(new Intent(this, LockService.class));
+              label();
+            }
+
+            void label() { power.setText(LockService.enabled(this) ? "Turn off" : "Turn on"); }
+
+            void toggle() {
+              boolean on = !LockService.enabled(this);
+              getSharedPreferences("app", MODE_PRIVATE).edit().putBoolean("on", on).apply();
+              if (on) startForegroundService(new Intent(this, LockService.class)); else stopService(new Intent(this, LockService.class));
+              label();
+            }
+
+            Uri app() { return Uri.parse("package:" + getPackageName()); }
+            Intent details() { return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, app()); }
+
+            void open(Intent i) {
+              try { startActivity(i); }
+              catch (RuntimeException e) { startActivity(details()); }   // a page that this phone does not have
+            }
+
+            void say(String s, int size, int color) {
+              TextView t = new TextView(this);
+              t.setText(s); t.setTextSize(size); t.setTextColor(color); t.setTypeface(Typeface.MONOSPACE); t.setPadding(0, 16, 0, 16);
+              list.addView(t);
+            }
+
+            Button add(String s, final Runnable what) {
+              Button b = new Button(this);
+              b.setText(s); b.setAllCaps(false); b.setTypeface(Typeface.MONOSPACE);
+              b.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { what.run(); } });
+              list.addView(b);
+              return b;
+            }
+          }
+          END_OF_FILE
+      - name: Reuse the signing key
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ~/ricelock-key
+          key: ricelock-key-v1
+      - name: Build the app
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          JAR=""; TOOLS=""
+          for v in 36 35 34; do
+            if [ -z "$JAR" ] && [ -f "$SDK/platforms/android-$v/android.jar" ]; then JAR="$SDK/platforms/android-$v/android.jar"; fi
+            if [ -z "$TOOLS" ] && [ -x "$SDK/build-tools/$v.0.0/d8" ]; then TOOLS="$SDK/build-tools/$v.0.0"; fi
+          done
+          if [ -z "$JAR" ] || [ -z "$TOOLS" ]; then
+            (yes || true) | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+            JAR="$SDK/platforms/android-36/android.jar"; TOOLS="$SDK/build-tools/36.0.0"
+          fi
+          echo "Using $JAR and $TOOLS"
+          cd app
+          mkdir -p assets out/classes out/dex
+          sudo apt-get install -y -qq fonts-jetbrains-mono > /dev/null || true
+          for pair in "Bold bold" "Regular regular"; do
+            set -- $pair
+            font=$(find /usr/share/fonts -name "JetBrainsMono-$1.ttf" | head -1)
+            if [ -n "$font" ]; then cp "$font" "assets/$2.ttf"; fi
+          done
+          ls assets
+          "$TOOLS/aapt2" compile --dir res -o out/res.zip
+          "$TOOLS/aapt2" link -I "$JAR" --manifest AndroidManifest.xml --min-sdk-version 27 --target-sdk-version 34 -A assets -o out/base.apk out/res.zip
+          javac --release 11 -Xlint:-options -encoding UTF-8 -classpath "$JAR" -d out/classes $(find src -name '*.java')
+          "$TOOLS/d8" --release --min-api 27 --lib "$JAR" --output out/dex $(find out/classes -name '*.class')
+          (cd out/dex && zip -q ../base.apk classes.dex)
+          "$TOOLS/zipalign" -f -p 4 out/base.apk out/aligned.apk
+          KEY="$HOME/ricelock-key/key.jks"
+          if [ ! -f "$KEY" ]; then
+            mkdir -p "$HOME/ricelock-key"
+            keytool -genkeypair -keystore "$KEY" -storepass ricelock -keypass ricelock -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Rice Lock"
+          fi
+          "$TOOLS/apksigner" sign --ks "$KEY" --ks-pass pass:ricelock --key-pass pass:ricelock --out "$GITHUB_WORKSPACE/RiceLock.apk" out/aligned.apk
+          "$TOOLS/apksigner" verify "$GITHUB_WORKSPACE/RiceLock.apk"
+      - name: Put it under Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest RiceLock.apk --title "Rice Lock" --notes "Tap RiceLock.apk to download it."
