@@ -15,12 +15,13 @@ jobs:
           mkdir -p app
           cat > app/AndroidManifest.xml <<'END_OF_FILE'
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ricelock" android:versionCode="1" android:versionName="1.0">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ricelock" android:versionCode="2" android:versionName="1.1">
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
             <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
             <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
             <application android:label="Rice Lock" android:icon="@drawable/icon" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name="ricelock.MainActivity" android:exported="true">
                 <intent-filter>
@@ -28,7 +29,7 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
-              <activity android:name="ricelock.LockActivity" android:exported="false" android:showWhenLocked="true" android:launchMode="singleInstance"
+              <activity android:name="ricelock.LockActivity" android:theme="@style/Lock" android:exported="false" android:showWhenLocked="true" android:launchMode="singleInstance"
                 android:taskAffinity="" android:excludeFromRecents="true" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|keyboardHidden|uiMode"/>
               <service android:name="ricelock.LockService" android:exported="false" android:foregroundServiceType="specialUse">
                 <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Shows a clock when the screen locks"/>
@@ -49,6 +50,27 @@ jobs:
             <path android:fillColor="#7FBFC9" android:pathData="M26,62h8v14h-8zM38,50h8v26h-8zM50,38h8v38h-8zM62,50h8v26h-8z"/>
             <path android:fillColor="#F5B58A" android:pathData="M74,62h8v14h-8z"/>
           </vector>
+          END_OF_FILE
+          mkdir -p app/res/values-v31
+          cat > app/res/values-v31/styles.xml <<'END_OF_FILE'
+          <resources>
+            <style name="Lock" parent="@android:style/Theme.Material.NoActionBar">
+              <item name="android:windowBackground">@color/bg</item>
+              <item name="android:windowAnimationStyle">@null</item>
+              <item name="android:windowSplashScreenBackground">@color/bg</item>
+              <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+            </style>
+          </resources>
+          END_OF_FILE
+          mkdir -p app/res/values
+          cat > app/res/values/styles.xml <<'END_OF_FILE'
+          <resources>
+            <color name="bg">#1E1E2A</color>
+            <style name="Lock" parent="@android:style/Theme.Material.NoActionBar">
+              <item name="android:windowBackground">@color/bg</item>
+              <item name="android:windowAnimationStyle">@null</item>
+            </style>
+          </resources>
           END_OF_FILE
           mkdir -p app/src/ricelock
           cat > app/src/ricelock/BootReceiver.java <<'END_OF_FILE'
@@ -99,7 +121,17 @@ jobs:
             ClockView(Context context, Runnable onSwipe) {
               super(context);
               this.onSwipe = onSwipe;
-              face = new Face(font(context, "bold.ttf", Typeface.BOLD), font(context, "regular.ttf", Typeface.NORMAL));
+              warm(context);
+              face = new Face(bold, regular);
+            }
+
+            static Typeface bold, regular;
+
+            /** Reads the fonts once, ahead of the first lock. */
+            static void warm(Context context) {
+              if (bold != null) return;
+              bold = font(context, "bold.ttf", Typeface.BOLD);
+              regular = font(context, "regular.ttf", Typeface.NORMAL);
             }
 
             static Typeface font(Context context, String name, int style) {
@@ -260,12 +292,13 @@ jobs:
           public class LockActivity extends Activity {
             KeyguardManager keyguard;
             boolean preview;
+            static boolean showing;
 
             final BroadcastReceiver state = new BroadcastReceiver() {
               @Override public void onReceive(Context context, Intent i) {
                 if (preview) return;
                 // Unlocked (by fingerprint or face), or woken before the phone had locked: get out of the way.
-                if (Intent.ACTION_USER_PRESENT.equals(i.getAction()) || !keyguard.isKeyguardLocked()) finish();
+                if (Intent.ACTION_USER_PRESENT.equals(i.getAction()) || !keyguard.isKeyguardLocked()) leave();
               }
             };
 
@@ -298,11 +331,21 @@ jobs:
 
             @Override protected void onDestroy() { unregisterReceiver(state); super.onDestroy(); }
 
+            @Override protected void onResume() { super.onResume(); overridePendingTransition(0, 0); showing = true; }
+            @Override protected void onStop() { showing = false; super.onStop(); }
+            @Override public void onBackPressed() { leave(); }
+
+            /** Steps behind instead of closing, so that the next lock finds the clock ready. */
+            void leave() {
+              if (!moveTaskToBack(true)) finish();
+              overridePendingTransition(0, 0);
+            }
+
             void unlock() {
-              if (preview || !keyguard.isKeyguardLocked()) { finish(); return; }
+              if (preview || !keyguard.isKeyguardLocked()) { leave(); return; }
               keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
-                @Override public void onDismissSucceeded() { finish(); }
-                @Override public void onDismissError() { finish(); }   // shows the phone's own lock screen
+                @Override public void onDismissSucceeded() { leave(); }
+                @Override public void onDismissError() { leave(); }   // shows the phone's own lock screen
               });
             }
           }
@@ -311,6 +354,7 @@ jobs:
           cat > app/src/ricelock/LockService.java <<'END_OF_FILE'
           package ricelock;
 
+          import android.app.KeyguardManager;
           import android.app.Notification;
           import android.app.NotificationChannel;
           import android.app.NotificationManager;
@@ -321,20 +365,38 @@ jobs:
           import android.content.Intent;
           import android.content.IntentFilter;
           import android.media.AudioManager;
+          import android.os.Handler;
           import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
 
           /** Android tells only a running app that the screen went off, so this stays on with a quiet notification. */
           public class LockService extends Service {
-            final BroadcastReceiver off = new BroadcastReceiver() {
+            final Handler handler = new Handler(Looper.getMainLooper());
+            PowerManager.WakeLock awake;
+
+            final BroadcastReceiver screen = new BroadcastReceiver() {
               @Override public void onReceive(Context context, Intent i) {
                 AudioManager audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
                 if (audio.getMode() != AudioManager.MODE_NORMAL) return;   // a call: the screen goes off at the ear
-                try {
-                  startActivity(new Intent(LockService.this, LockActivity.class)
-                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
-                } catch (RuntimeException e) { android.util.Log.w("RiceLock", e); }
+                if (Intent.ACTION_SCREEN_OFF.equals(i.getAction())) {
+                  awake.acquire(3000);   // the phone must not doze off before the clock is up
+                  show();
+                } else {
+                  // Woken, and the clock is not there: the phone held it back, so ask again.
+                  handler.postDelayed(new Runnable() { @Override public void run() {
+                    KeyguardManager keyguard = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                    if (!LockActivity.showing && keyguard.isKeyguardLocked()) show();
+                  } }, 250);
+                }
               }
             };
+
+            void show() {
+              try {
+                startActivity(new Intent(this, LockActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+              } catch (RuntimeException e) { android.util.Log.w("RiceLock", e); }
+            }
 
             static boolean enabled(Context c) { return c.getSharedPreferences("app", MODE_PRIVATE).getBoolean("on", false); }
 
@@ -345,11 +407,16 @@ jobs:
               Notification n = new Notification.Builder(this, "run").setSmallIcon(android.R.drawable.ic_lock_idle_lock).setContentTitle("Rice Lock is on")
                   .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE)).build();
               startForeground(1, n);
-              registerReceiver(off, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+              ClockView.warm(this);
+              awake = ((PowerManager) getSystemService(Context.POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ricelock:show");
+              IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+              f.addAction(Intent.ACTION_SCREEN_ON);
+              f.setPriority(IntentFilter.SYSTEM_HIGH_PRIORITY - 1);
+              registerReceiver(screen, f);
             }
 
             @Override public int onStartCommand(Intent i, int flags, int id) { return START_STICKY; }
-            @Override public void onDestroy() { unregisterReceiver(off); super.onDestroy(); }
+            @Override public void onDestroy() { unregisterReceiver(screen); handler.removeCallbacksAndMessages(null); super.onDestroy(); }
             @Override public IBinder onBind(Intent i) { return null; }
           }
           END_OF_FILE
